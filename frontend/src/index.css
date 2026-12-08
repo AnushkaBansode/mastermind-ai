@@ -1,0 +1,285 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --mm-midnight: #0B1026;
+    --mm-indigo: #171B3D;
+    --mm-lavender: #A78BFA;
+    --mm-silver: #D8DCEB;
+    --mm-periwinkle: #818CF8;
+    --mm-soft-white: #F5F3FF;
+  }
+
+  html {
+    font-family: 'Inter', 'Noto Sans Devanagari', system-ui, -apple-system, sans-serif;
+    scroll-behavior: smooth;
+    overflow-x: hidden;
+  }
+
+  body {
+    background-color: var(--mm-soft-white);
+    background-image:
+      radial-gradient(ellipse 75% 45% at 14% 0%, rgba(167, 139, 250, 0.22) 0%, transparent 50%),
+      radial-gradient(ellipse 65% 40% at 88% 6%, rgba(129, 140, 248, 0.18) 0%, transparent 46%),
+      linear-gradient(180deg, #F5F3FF 0%, #ECEFFA 52%, #E6EAF7 100%);
+    color: var(--mm-midnight);
+    min-height: 100vh;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .dark body {
+    background-color: var(--mm-midnight);
+    background-image:
+      radial-gradient(ellipse 85% 55% at 16% -6%, rgba(129, 140, 248, 0.22) 0%, transparent 58%),
+      radial-gradient(ellipse 70% 48% at 86% 6%, rgba(167, 139, 250, 0.17) 0%, transparent 52%),
+      radial-gradient(ellipse 60% 45% at 50% 100%, rgba(23, 27, 61, 0.8) 0%, transparent 65%),
+      linear-gradient(180deg, #0B1026 0%, #0E1433 50%, #0B1026 100%);
+    color: var(--mm-soft-white);
+  }
+
+  h1, h2, h3, h4 {
+    font-family: 'Plus Jakarta Sans', 'Noto Sans Devanagari', 'Inter', sans-serif;
+    letter-spacing: -0.015em;
+  }
+
+  :focus-visible {
+    outline: 2px solid #A78BFA;
+    outline-offset: 2px;
+  }
+}
+
+@keyframes mm-twinkle-soft {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
+@keyframes mm-twinkle-layer {
+  0%, 100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes mm-ambient-drift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -6px, 0);
+  }
+}
+
+@keyframes mm-page-rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mm-twinkle-slow {
+  animation: mm-twinkle-soft 6.5s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.mm-twinkle-slower {
+  animation: mm-twinkle-soft 9.5s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.mm-twinkle-mid-layer {
+  animation: mm-twinkle-layer 8s ease-in-out infinite;
+}
+
+.mm-ambient-drift {
+  animation: mm-ambient-drift 42s ease-in-out infinite;
+}
+
+.mm-page-enter {
+  animation: mm-page-rise 220ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mm-twinkle-slow,
+  .mm-twinkle-slower,
+  .mm-twinkle-mid-layer,
+  .mm-ambient-drift,
+  .mm-page-enter {
+    animation: none !important;
+  }
+}
+
+/* LAYER 1 (Deep Background): High-density field of tiny faint pinpoint stars */
+.starfield-deep {
+  background-image:
+    radial-gradient(1px 1px at 4% 8%, rgba(129, 140, 248, 0.38), transparent),
+    radial-gradient(1px 1px at 11% 22%, rgba(167, 139, 250, 0.35), transparent),
+    radial-gradient(1px 1px at 17% 5%, rgba(23, 27, 61, 0.24), transparent),
+    radial-gradient(1px 1px at 22% 38%, rgba(129, 140, 248, 0.36), transparent),
+    radial-gradient(1px 1px at 28% 16%, rgba(167, 139, 250, 0.34), transparent),
+    radial-gradient(1px 1px at 34% 62%, rgba(23, 27, 61, 0.24), transparent),
+    radial-gradient(1px 1px at 39% 29%, rgba(129, 140, 248, 0.35), transparent),
+    radial-gradient(1px 1px at 45% 84%, rgba(167, 139, 250, 0.34), transparent),
+    radial-gradient(1px 1px at 51% 12%, rgba(129, 140, 248, 0.35), transparent),
+    radial-gradient(1px 1px at 56% 47%, rgba(23, 27, 61, 0.22), transparent),
+    radial-gradient(1px 1px at 62% 73%, rgba(167, 139, 250, 0.36), transparent),
+    radial-gradient(1px 1px at 68% 19%, rgba(129, 140, 248, 0.34), transparent),
+    radial-gradient(1px 1px at 73% 55%, rgba(167, 139, 250, 0.34), transparent),
+    radial-gradient(1px 1px at 79% 9%, rgba(23, 27, 61, 0.25), transparent),
+    radial-gradient(1px 1px at 84% 36%, rgba(129, 140, 248, 0.36), transparent),
+    radial-gradient(1px 1px at 89% 79%, rgba(167, 139, 250, 0.34), transparent),
+    radial-gradient(1px 1px at 94% 24%, rgba(129, 140, 248, 0.36), transparent),
+    radial-gradient(1px 1px at 97% 64%, rgba(23, 27, 61, 0.24), transparent),
+    radial-gradient(1px 1px at 8% 72%, rgba(129, 140, 248, 0.32), transparent),
+    radial-gradient(1px 1px at 19% 89%, rgba(167, 139, 250, 0.34), transparent),
+    radial-gradient(1px 1px at 43% 4%, rgba(129, 140, 248, 0.32), transparent),
+    radial-gradient(1px 1px at 64% 92%, rgba(167, 139, 250, 0.32), transparent);
+  background-size: 420px 300px;
+}
+
+.dark .starfield-deep {
+  background-image:
+    radial-gradient(1px 1px at 4% 8%, rgba(245, 243, 255, 0.62), transparent),
+    radial-gradient(1px 1px at 11% 22%, rgba(216, 220, 235, 0.52), transparent),
+    radial-gradient(1px 1px at 17% 5%, rgba(167, 139, 250, 0.65), transparent),
+    radial-gradient(1px 1px at 22% 38%, rgba(245, 243, 255, 0.56), transparent),
+    radial-gradient(1px 1px at 28% 16%, rgba(129, 140, 248, 0.62), transparent),
+    radial-gradient(1px 1px at 34% 62%, rgba(216, 220, 235, 0.48), transparent),
+    radial-gradient(1px 1px at 39% 29%, rgba(245, 243, 255, 0.64), transparent),
+    radial-gradient(1px 1px at 45% 84%, rgba(167, 139, 250, 0.58), transparent),
+    radial-gradient(1px 1px at 51% 12%, rgba(245, 243, 255, 0.56), transparent),
+    radial-gradient(1px 1px at 56% 47%, rgba(216, 220, 235, 0.46), transparent),
+    radial-gradient(1px 1px at 62% 73%, rgba(129, 140, 248, 0.6), transparent),
+    radial-gradient(1px 1px at 68% 19%, rgba(245, 243, 255, 0.6), transparent),
+    radial-gradient(1px 1px at 73% 55%, rgba(167, 139, 250, 0.55), transparent),
+    radial-gradient(1px 1px at 79% 9%, rgba(216, 220, 235, 0.54), transparent),
+    radial-gradient(1px 1px at 84% 36%, rgba(245, 243, 255, 0.62), transparent),
+    radial-gradient(1px 1px at 89% 79%, rgba(129, 140, 248, 0.56), transparent),
+    radial-gradient(1px 1px at 94% 24%, rgba(245, 243, 255, 0.58), transparent),
+    radial-gradient(1px 1px at 97% 64%, rgba(167, 139, 250, 0.52), transparent),
+    radial-gradient(1px 1px at 8% 72%, rgba(216, 220, 235, 0.5), transparent),
+    radial-gradient(1px 1px at 19% 89%, rgba(245, 243, 255, 0.54), transparent),
+    radial-gradient(1px 1px at 43% 4%, rgba(167, 139, 250, 0.58), transparent),
+    radial-gradient(1px 1px at 64% 92%, rgba(216, 220, 235, 0.5), transparent);
+  background-size: 420px 300px;
+}
+
+/* LAYER 2 (Midground): Moderately visible lavender & silver stars + soft glows */
+.starfield-mid {
+  background-image:
+    radial-gradient(1.5px 1.5px at 7% 15%, rgba(129, 140, 248, 0.52), transparent),
+    radial-gradient(1.8px 1.8px at 18% 52%, rgba(167, 139, 250, 0.48), transparent),
+    radial-gradient(1.5px 1.5px at 31% 19%, rgba(23, 27, 61, 0.3), transparent),
+    radial-gradient(1.8px 1.8px at 47% 66%, rgba(129, 140, 248, 0.46), transparent),
+    radial-gradient(1.5px 1.5px at 61% 27%, rgba(167, 139, 250, 0.48), transparent),
+    radial-gradient(1.8px 1.8px at 76% 71%, rgba(129, 140, 248, 0.5), transparent),
+    radial-gradient(1.5px 1.5px at 88% 18%, rgba(167, 139, 250, 0.46), transparent),
+    radial-gradient(1.8px 1.8px at 93% 85%, rgba(129, 140, 248, 0.44), transparent),
+    radial-gradient(5px 5px at 26% 79%, rgba(167, 139, 250, 0.16), transparent),
+    radial-gradient(6px 6px at 82% 41%, rgba(129, 140, 248, 0.15), transparent);
+  background-size: 560px 410px;
+}
+
+.dark .starfield-mid {
+  background-image:
+    radial-gradient(1.6px 1.6px at 7% 15%, rgba(245, 243, 255, 0.85), transparent),
+    radial-gradient(2px 2px at 18% 52%, rgba(167, 139, 250, 0.82), transparent),
+    radial-gradient(1.6px 1.6px at 31% 19%, rgba(216, 220, 235, 0.78), transparent),
+    radial-gradient(2px 2px at 47% 66%, rgba(129, 140, 248, 0.82), transparent),
+    radial-gradient(1.8px 1.8px at 61% 27%, rgba(245, 243, 255, 0.82), transparent),
+    radial-gradient(2px 2px at 76% 71%, rgba(167, 139, 250, 0.85), transparent),
+    radial-gradient(1.6px 1.6px at 88% 18%, rgba(216, 220, 235, 0.8), transparent),
+    radial-gradient(2px 2px at 93% 85%, rgba(245, 243, 255, 0.78), transparent),
+    radial-gradient(7px 7px at 26% 79%, rgba(167, 139, 250, 0.28), transparent),
+    radial-gradient(8px 8px at 82% 41%, rgba(129, 140, 248, 0.24), transparent),
+    radial-gradient(6px 6px at 53% 11%, rgba(167, 139, 250, 0.24), transparent);
+  background-size: 560px 410px;
+}
+
+/* Subtle chess-inspired tactical grid for hero & strategy surfaces */
+.chess-grid-subtle {
+  background-image:
+    linear-gradient(45deg, rgba(129, 140, 248, 0.05) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(129, 140, 248, 0.05) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(129, 140, 248, 0.05) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(129, 140, 248, 0.05) 75%);
+  background-size: 32px 32px;
+  background-position: 0 0, 0 16px, 16px -16px, -16px 0;
+}
+
+.dark .chess-grid-subtle {
+  background-image:
+    linear-gradient(45deg, rgba(167, 139, 250, 0.055) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(167, 139, 250, 0.055) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(167, 139, 250, 0.055) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(167, 139, 250, 0.055) 75%);
+}
+
+/* Layered Midnights frosted card surface — starry sky remains subtly visible around edges */
+.midnights-card {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, rgba(245, 243, 255, 0.88) 100%);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(129, 140, 248, 0.26);
+  box-shadow:
+    0 1px 2px rgba(11, 16, 38, 0.04),
+    0 12px 30px -18px rgba(23, 27, 61, 0.16);
+  transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+}
+
+.dark .midnights-card {
+  background: linear-gradient(180deg, rgba(23, 27, 61, 0.82) 0%, rgba(11, 16, 38, 0.88) 100%);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(167, 139, 250, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(216, 220, 235, 0.08),
+    0 14px 36px -18px rgba(4, 6, 18, 0.78);
+}
+
+/* Hero surface with gentle ambient corner glow + subtle starry dust */
+.midnights-hero {
+  background:
+    radial-gradient(circle at 92% 16%, rgba(167, 139, 250, 0.18) 0%, transparent 42%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(245, 243, 255, 0.9) 100%);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(129, 140, 248, 0.3);
+  box-shadow:
+    0 1px 2px rgba(11, 16, 38, 0.04),
+    0 16px 36px -20px rgba(23, 27, 61, 0.18);
+}
+
+.dark .midnights-hero {
+  background:
+    radial-gradient(circle at 92% 14%, rgba(167, 139, 250, 0.2) 0%, transparent 44%),
+    radial-gradient(circle at 10% 90%, rgba(129, 140, 248, 0.14) 0%, transparent 42%),
+    linear-gradient(180deg, rgba(23, 27, 61, 0.86) 0%, rgba(11, 16, 38, 0.91) 100%);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(167, 139, 250, 0.3);
+  box-shadow:
+    inset 0 1px 0 rgba(245, 243, 255, 0.09),
+    0 18px 42px -20px rgba(4, 6, 18, 0.85);
+}
+
+.midnights-subcard {
+  background: rgba(245, 243, 255, 0.78);
+  border: 1px solid rgba(129, 140, 248, 0.22);
+}
+
+.dark .midnights-subcard {
+  background: rgba(11, 16, 38, 0.78);
+  border: 1px solid rgba(167, 139, 250, 0.18);
+}
