@@ -1,3 +1,5 @@
+import base64
+import binascii
 import secrets
 from pathlib import Path
 from typing import Literal
@@ -50,6 +52,7 @@ class Settings(BaseSettings):
     langsmith_project: str = "mastermind-ai"
 
     auth_secret_key: str = ""
+    checkpoint_encryption_key: str = ""
     confidence_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
@@ -88,6 +91,49 @@ class Settings(BaseSettings):
         if self.app_env.lower() == "production":
             raise RuntimeError("AUTH_SECRET_KEY must be configured in production.")
         return _EPHEMERAL_DEV_SECRET
+
+    def resolve_checkpoint_postgres_uri(self, for_migrations: bool = False) -> str:
+        """Return a psycopg-compatible PostgreSQL URI for LangGraph PostgresSaver."""
+        sa_uri = (
+            self.resolved_migration_database_url(require_postgres=True)
+            if for_migrations
+            else self.resolved_database_url(require_postgres=True)
+        )
+        if sa_uri.startswith("postgresql+psycopg://"):
+            return "postgresql://" + sa_uri[len("postgresql+psycopg://") :]
+        return sa_uri
+
+    def resolved_checkpoint_encryption_key(self) -> bytes:
+        """Return the stable 32-byte AES-256 key for checkpoint encryption or fail safely."""
+        raw = self.checkpoint_encryption_key.strip()
+        if not raw:
+            raise RuntimeError(
+                "CHECKPOINT_ENCRYPTION_KEY is not configured. Persistent encrypted checkpointing requires a stable 32-byte key."
+            )
+
+        if len(raw) == 64:
+            try:
+                decoded_hex = bytes.fromhex(raw)
+                if len(decoded_hex) == 32:
+                    return decoded_hex
+            except ValueError:
+                pass
+
+        try:
+            padded = raw + "=" * (-len(raw) % 4)
+            decoded_b64 = base64.urlsafe_b64decode(padded.encode("ascii"))
+            if len(decoded_b64) == 32:
+                return decoded_b64
+        except (ValueError, UnicodeEncodeError, binascii.Error):
+            pass
+
+        raw_bytes = raw.encode("utf-8")
+        if len(raw_bytes) == 32:
+            return raw_bytes
+
+        raise RuntimeError(
+            "CHECKPOINT_ENCRYPTION_KEY must be a valid 32-byte key (urlsafe-base64 or 64-char hex)."
+        )
 
 
 settings = Settings()

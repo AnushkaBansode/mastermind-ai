@@ -259,3 +259,26 @@ class AuditEvent(Base):
     output_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
     result: Mapped[str] = mapped_column(String(32), nullable=False)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, index=True)
+
+
+class IntakeSession(Base):
+    """Server-owned mapping between intake workflow threads and verified citizen sessions."""
+
+    __tablename__ = "intake_sessions"
+
+    request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    citizen_session_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    owner_actor_id: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    intake_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="text")
+    language_hint: Mapped[str] = mapped_column(String(8), nullable=False, default="en")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="INITIALIZED", index=True)
+    clarification_round: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sensitive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    identity_hiding: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    external_tracing_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    grievance_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("grievances.grievance_id"), unique=True, nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
