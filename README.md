@@ -39,10 +39,10 @@ MASTERmind introduces a coordinated AI-driven ecosystem that can:
 | Backend | Python, FastAPI |
 | Agent Orchestration | LangGraph |
 | LLM | Google Gemini API |
-| Database | Supabase PostgreSQL |
-| Vector Database | ChromaDB |
-| Embeddings | Sentence Transformers |
-| Machine Learning | Scikit-learn |
+| Database | Supabase PostgreSQL (SQLAlchemy 2.0 + Alembic) |
+| Vector Database | ChromaDB (Local Persistent Store) |
+| Embeddings | Local Scikit-learn TF-IDF + SVD (`tfidf_rag_pipeline.joblib`) |
+| Machine Learning | Scikit-learn (`sla_breach_model_v1.joblib` + deterministic fallback) |
 
 ## 🏗️ Architecture
 
@@ -81,7 +81,36 @@ MASTERmind-AI/
 
 ## 🚀 Project Status
 
-Layers 1, 2, and 3 (Data Foundation, PostgreSQL Policy Core, and Multi-Agent LangGraph Intake + Frontend Integration + LangSmith Observability) are implemented and verified.
+Layers 1–4 and Layer 5 Stages 5.1–5.3 are implemented and verified:
+- **Layer 1 & 2:** Official CSV ingestion, Supabase PostgreSQL (`SQLAlchemy 2.0` + `Alembic`), 5-role RBAC, deterministic `CategoryMaster` policy gate, state-machine validation, and immutable `AuditEvent` logging.
+- **Layer 3:** 5-agent pre-confirmation LangGraph intake workflow with AES-256 encrypted PostgreSQL checkpoints, EN/HI/MR localization, citizen confirmation gate, and privacy-safe LangSmith tracing.
+- **Layer 4:** Local TF-IDF + SVD ChromaDB advisory precedent search (`./data/chroma`), multi-signal duplicate detection & incident clustering, and Scikit-learn SLA risk prediction (`data/models/sla_breach_model_v1.joblib`) with deterministic fallback.
+- **Layer 5 (5.1–5.5):** Production auth hardening (`/api/auth/citizen-session`, `/api/auth/login`), rate-limiting & `X-Request-ID` middleware, backend voice intake (`POST /api/intake/voice`), complete simulated notification sink (`GET /api/notifications`), periodic SLA sweep scheduler, composite DB indexes, batched queries + pagination, deep readiness probe (`GET /api/health/ready`), Docker + Compose packaging, deterministic demo seeding (`scripts/demo_seed.py`), and end-to-end 3-scenario validation.
+
+See [docs/DEMO_AND_DEPLOYMENT.md](docs/DEMO_AND_DEPLOYMENT.md) for the complete container deployment guide, production hosting recommendations, and 3-scenario Hackathon Demo Runbook.
+
+## 🗄️ Database Migrations & Health Probes
+
+### Running Alembic Migrations
+Ensure `DATABASE_URL` (and optionally `MIGRATION_DATABASE_URL`) is configured in `.env`, then run from the project root or `backend/`:
+```powershell
+python -m alembic -c backend/alembic.ini upgrade head
+```
+Revisions included:
+1. `0001_initial_schema` — Core 12 domain tables (`departments`, `categories`, `historical_grievances`, `incidents`, `grievances`, `status_history`, `case_links`, `precedent_links`, `sla_predictions`, `escalations`, `human_reviews`, `notifications`, `audit_events`).
+2. `0002_intake_checkpoints` — `intake_sessions` + LangGraph PostgreSQL checkpoint tables.
+3. `0003_production_indexes` — Composite and query-pattern indexes across hot status, SLA deadline, notification, case-link, and audit paths.
+
+### Seed Data, Vector Index & SLA Artifact Setup
+```powershell
+python scripts/migrate_to_postgres.py
+python scripts/index_historical_grievances.py
+python scripts/train_sla_model.py
+```
+
+### Liveness & Readiness Endpoints
+- `GET /api/health` — Lightweight liveness check reporting active database dialect and `auth_mode` (`development` / `production`).
+- `GET /api/health/ready` — Deep readiness probe returning `200 ready` or `503 not_ready` with sanitized subsystem statuses (`database`, `master_data`, `checkpointer`, `sla_model`, `rag_vector_store`, `sla_scheduler`) without exposing secrets or connection strings. Pass `?strict=true` to require local SLA ML and ChromaDB vector stores to both report `ready`.
 
 ## 🔭 Observability (LangSmith)
 

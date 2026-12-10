@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable
 from uuid import uuid4
@@ -327,17 +328,51 @@ def train_and_evaluate_sla_models(
     }
 
 
+_SLA_ARTIFACT_LOCK = threading.Lock()
+_SLA_ARTIFACT_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+
+
+def clear_sla_artifact_cache() -> None:
+    """Clear in-memory cached Joblib SLA model artifacts."""
+    with _SLA_ARTIFACT_LOCK:
+        _SLA_ARTIFACT_CACHE.clear()
+
+
 def _load_sla_artifact(model_path: Path | str | None = None) -> dict[str, Any] | None:
     path = Path(model_path) if model_path is not None else Path(settings.sla_model_path)
     if not path.exists():
         return None
     try:
+        cache_key = str(path.resolve())
+        mtime_ns = path.stat().st_mtime_ns
+        with _SLA_ARTIFACT_LOCK:
+            cached = _SLA_ARTIFACT_CACHE.get(cache_key)
+            if cached is not None and cached[0] == mtime_ns:
+                return cached[1]
         loaded = joblib.load(path)
         if isinstance(loaded, dict) and "pipeline" in loaded and "model_version" in loaded:
+            with _SLA_ARTIFACT_LOCK:
+                _SLA_ARTIFACT_CACHE[cache_key] = (mtime_ns, loaded)
             return loaded
     except Exception:
         return None
     return None
+
+
+def check_sla_model_readiness(model_path: Path | str | None = None) -> dict[str, object]:
+    """Return non-secret readiness status for the local Scikit-learn SLA prediction artifact."""
+    artifact = _load_sla_artifact(model_path=model_path)
+    if artifact is None:
+        return {
+            "status": "degraded",
+            "model_loaded": False,
+            "model_version": SLA_FALLBACK_MODEL_VERSION,
+        }
+    return {
+        "status": "ready",
+        "model_loaded": True,
+        "model_version": str(artifact.get("model_version") or SLA_ML_MODEL_VERSION),
+    }
 
 
 def calculate_breach_probability(
@@ -658,24 +693,14 @@ def persist_sla_prediction_and_escalation(
     return pred_row, escalation_row
 
 
-def build_sla_prediction_payload_for_grievance(
+def _serialize_sla_payload_from_rows(
     db: Session,
     *,
     grievance: Grievance,
+    pred_row: SlaPrediction | None,
+    esc_row: Escalation | None,
     model_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Serialize persisted SlaPrediction + Escalation into frontend SlaPrediction contract."""
-    pred_row = db.scalar(
-        select(SlaPrediction)
-        .where(SlaPrediction.grievance_id == grievance.grievance_id)
-        .order_by(SlaPrediction.created_at.desc())
-    )
-    esc_row = db.scalar(
-        select(Escalation)
-        .where(Escalation.grievance_id == grievance.grievance_id)
-        .order_by(Escalation.created_at.desc())
-    )
-
     if pred_row is None:
         computed = predict_sla_breach(db, grievance=grievance, model_path=model_path)
         return {
@@ -730,6 +755,58 @@ def build_sla_prediction_payload_for_grievance(
         ),
         "prediction_timestamp": pred_row.created_at.isoformat(),
     }
+
+
+def build_sla_prediction_payload_batch(
+    db: Session,
+    *,
+    grievances: list[Grievance],
+    model_path: Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Batch-load SlaPrediction + Escalation rows for multiple grievances in 2 queries."""
+    if not grievances:
+        return {}
+    gids = [g.grievance_id for g in grievances]
+    pred_map: dict[str, SlaPrediction] = {}
+    for pred in db.scalars(
+        select(SlaPrediction)
+        .where(SlaPrediction.grievance_id.in_(gids))
+        .order_by(SlaPrediction.created_at.asc())
+    ).all():
+        pred_map[pred.grievance_id] = pred
+
+    esc_map: dict[str, Escalation] = {}
+    for esc in db.scalars(
+        select(Escalation)
+        .where(Escalation.grievance_id.in_(gids))
+        .order_by(Escalation.created_at.asc())
+    ).all():
+        esc_map[esc.grievance_id] = esc
+
+    return {
+        g.grievance_id: _serialize_sla_payload_from_rows(
+            db,
+            grievance=g,
+            pred_row=pred_map.get(g.grievance_id),
+            esc_row=esc_map.get(g.grievance_id),
+            model_path=model_path,
+        )
+        for g in grievances
+    }
+
+
+def build_sla_prediction_payload_for_grievance(
+    db: Session,
+    *,
+    grievance: Grievance,
+    model_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Serialize persisted SlaPrediction + Escalation into frontend SlaPrediction contract."""
+    return build_sla_prediction_payload_batch(
+        db,
+        grievances=[grievance],
+        model_path=model_path,
+    )[grievance.grievance_id]
 
 
 def sla_prediction_node(

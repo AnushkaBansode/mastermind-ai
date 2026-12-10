@@ -24,7 +24,8 @@ def create_application(app_settings: Settings = settings) -> FastAPI:
             app_settings=app_settings,
             allow_in_memory_fallback=not app_settings.is_production(),
         )
-        manager.startup()
+        if app_settings.is_production():
+            manager.startup()
         scheduler = SlaSweepScheduler(session_factory=SessionLocal, app_settings=app_settings)
         await scheduler.start()
         application.state.settings = app_settings

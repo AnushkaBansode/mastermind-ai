@@ -2,7 +2,8 @@ import json
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from sqlalchemy import select, text
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, settings
@@ -56,7 +57,10 @@ from app.schemas.api_models import (
     UpdateStatusRequest,
 )
 from app.services.audit_service import write_audit_event
-from app.services.duplicate_service import build_duplicate_candidates_payload_for_grievance
+from app.services.duplicate_service import (
+    build_duplicate_candidates_payload_batch,
+    build_duplicate_candidates_payload_for_grievance,
+)
 from app.services.grievance_service import (
     assign_grievance_department,
     create_confirmed_grievance,
@@ -71,15 +75,140 @@ from app.services.notification_service import (
 )
 from app.services.policy_service import redact_sensitive_text
 from app.services.rag_service import (
+    build_precedents_payload_batch,
     build_precedents_payload_for_grievance,
+    check_rag_store_readiness,
     retrieve_historical_precedents,
 )
 from app.services.sla_service import (
+    build_sla_prediction_payload_batch,
     build_sla_prediction_payload_for_grievance,
+    check_sla_model_readiness,
     run_periodic_sla_sweep,
 )
 
 router = APIRouter(prefix="/api")
+
+
+def _serialize_grievances_batch(
+    db: Session,
+    grievances: list[Grievance],
+    actor: ActorContext | None,
+    *,
+    model_path: str | None = None,
+) -> list[GrievanceDetailOut]:
+    """Serialize multiple grievances in constant bounded queries (eliminating N+1 lookups)."""
+    if not grievances:
+        return []
+
+    privileged_mask_view = actor is not None and actor.actor_type in {"HUMAN_REVIEWER", "SUPERVISOR"}
+    actor_type = actor.actor_type if actor is not None else None
+    gids = [g.grievance_id for g in grievances]
+    cat_ids = {g.category_id for g in grievances if g.category_id}
+    dept_ids = {g.department_id for g in grievances if g.department_id}
+
+    cat_map: dict[str, CategoryMaster] = (
+        {
+            c.category_id: c
+            for c in db.scalars(
+                select(CategoryMaster).where(CategoryMaster.category_id.in_(cat_ids))
+            ).all()
+        }
+        if cat_ids
+        else {}
+    )
+    dept_map: dict[str, Department] = (
+        {
+            d.department_id: d
+            for d in db.scalars(
+                select(Department).where(Department.department_id.in_(dept_ids))
+            ).all()
+        }
+        if dept_ids
+        else {}
+    )
+
+    history_by_gid: dict[str, list[StatusHistory]] = {gid: [] for gid in gids}
+    for hist_row in db.scalars(
+        select(StatusHistory)
+        .where(StatusHistory.grievance_id.in_(gids))
+        .order_by(StatusHistory.created_at.asc())
+    ).all():
+        history_by_gid[hist_row.grievance_id].append(hist_row)
+
+    notifs_by_gid: dict[str, list[Notification]] = {gid: [] for gid in gids}
+    for notif_row in db.scalars(
+        select(Notification)
+        .where(Notification.grievance_id.in_(gids))
+        .order_by(Notification.created_at.asc())
+    ).all():
+        notifs_by_gid[notif_row.grievance_id].append(notif_row)
+
+    precedents_map = build_precedents_payload_batch(db, grievance_ids=gids, actor_type=actor_type)
+    duplicates_map = build_duplicate_candidates_payload_batch(db, grievances=grievances, actor_type=actor_type)
+    sla_map = build_sla_prediction_payload_batch(
+        db,
+        grievances=grievances,
+        model_path=model_path or settings.sla_model_path,
+    )
+
+    serialized: list[GrievanceDetailOut] = []
+    for grievance in grievances:
+        should_mask = grievance.identity_hiding and not privileged_mask_view
+        category = cat_map.get(grievance.category_id) if grievance.category_id else None
+        department = dept_map.get(grievance.department_id) if grievance.department_id else None
+        serialized.append(
+            GrievanceDetailOut(
+                grievance_id=grievance.grievance_id,
+                public_reference=grievance.public_reference,
+                citizen_session_display=(
+                    "Identity Masked (Policy Protected)"
+                    if grievance.identity_hiding
+                    else grievance.citizen_session_id
+                ),
+                original_text=grievance.original_text,
+                normalised_text=grievance.normalised_text,
+                ai_summary=grievance.ai_summary,
+                language=grievance.language,
+                category_id=grievance.category_id,
+                category_label=(
+                    f"{category.category} — {category.subcategory}"
+                    if category is not None
+                    else "Unresolved (Pending Human Review)"
+                ),
+                subcategory_label=category.subcategory if category is not None else "",
+                department_id=grievance.department_id,
+                department_name=(
+                    department.department_name if department is not None else "Pending Human Review"
+                ),
+                assignee_id=grievance.assignee_id,
+                broad_location_taluka=redact_sensitive_text(should_mask, grievance.broad_location_taluka),
+                broad_location_locality=redact_sensitive_text(should_mask, grievance.broad_location_locality),
+                urgency=grievance.urgency,
+                status=grievance.status,
+                confidence=grievance.confidence,
+                sensitive=grievance.sensitive,
+                identity_hiding=grievance.identity_hiding,
+                policy_decision=grievance.policy_decision,
+                policy_reason_codes=json.loads(grievance.policy_reason_codes_json),
+                auto_close_blocked=grievance.sensitive,
+                root_incident_id=grievance.root_incident_id,
+                created_at=grievance.created_at,
+                due_at=grievance.due_at,
+                resolved_at=grievance.resolved_at,
+                status_history=[
+                    StatusHistoryOut.model_validate(r) for r in history_by_gid[grievance.grievance_id]
+                ],
+                notifications=[
+                    serialize_notification(n, public_reference=grievance.public_reference)
+                    for n in notifs_by_gid[grievance.grievance_id]
+                ],
+                precedents=precedents_map.get(grievance.grievance_id, []),
+                duplicate_candidates=duplicates_map.get(grievance.grievance_id, []),
+                sla_prediction=sla_map.get(grievance.grievance_id),
+            )
+        )
+    return serialized
 
 
 def _serialize_grievance(
@@ -87,81 +216,8 @@ def _serialize_grievance(
     grievance: Grievance,
     actor: ActorContext | None,
 ) -> GrievanceDetailOut:
-    """Serialize grievance while enforcing identity_hiding redaction rules."""
-    privileged_mask_view = actor is not None and actor.actor_type in {"HUMAN_REVIEWER", "SUPERVISOR"}
-    should_mask = grievance.identity_hiding and not privileged_mask_view
-
-    category = db.get(CategoryMaster, grievance.category_id) if grievance.category_id else None
-    department = db.get(Department, grievance.department_id) if grievance.department_id else None
-
-    history_rows = db.scalars(
-        select(StatusHistory)
-        .where(StatusHistory.grievance_id == grievance.grievance_id)
-        .order_by(StatusHistory.created_at.asc())
-    ).all()
-    notif_rows = db.scalars(
-        select(Notification)
-        .where(Notification.grievance_id == grievance.grievance_id)
-        .order_by(Notification.created_at.asc())
-    ).all()
-
-    return GrievanceDetailOut(
-        grievance_id=grievance.grievance_id,
-        public_reference=grievance.public_reference,
-        citizen_session_display=(
-            "Identity Masked (Policy Protected)" if grievance.identity_hiding else grievance.citizen_session_id
-        ),
-        original_text=grievance.original_text,
-        normalised_text=grievance.normalised_text,
-        ai_summary=grievance.ai_summary,
-        language=grievance.language,
-        category_id=grievance.category_id,
-        category_label=(
-            f"{category.category} — {category.subcategory}"
-            if category is not None
-            else "Unresolved (Pending Human Review)"
-        ),
-        subcategory_label=category.subcategory if category is not None else "",
-        department_id=grievance.department_id,
-        department_name=(
-            department.department_name if department is not None else "Pending Human Review"
-        ),
-        assignee_id=grievance.assignee_id,
-        broad_location_taluka=redact_sensitive_text(should_mask, grievance.broad_location_taluka),
-        broad_location_locality=redact_sensitive_text(should_mask, grievance.broad_location_locality),
-        urgency=grievance.urgency,
-        status=grievance.status,
-        confidence=grievance.confidence,
-        sensitive=grievance.sensitive,
-        identity_hiding=grievance.identity_hiding,
-        policy_decision=grievance.policy_decision,
-        policy_reason_codes=json.loads(grievance.policy_reason_codes_json),
-        auto_close_blocked=grievance.sensitive,
-        root_incident_id=grievance.root_incident_id,
-        created_at=grievance.created_at,
-        due_at=grievance.due_at,
-        resolved_at=grievance.resolved_at,
-        status_history=[StatusHistoryOut.model_validate(r) for r in history_rows],
-        notifications=[
-            serialize_notification(n, public_reference=grievance.public_reference)
-            for n in notif_rows
-        ],
-        precedents=build_precedents_payload_for_grievance(
-            db,
-            grievance_id=grievance.grievance_id,
-            actor_type=actor.actor_type if actor is not None else None,
-        ),
-        duplicate_candidates=build_duplicate_candidates_payload_for_grievance(
-            db,
-            grievance=grievance,
-            actor_type=actor.actor_type if actor is not None else None,
-        ),
-        sla_prediction=build_sla_prediction_payload_for_grievance(
-            db,
-            grievance=grievance,
-            model_path=settings.sla_model_path,
-        ),
-    )
+    """Serialize a single grievance while enforcing identity_hiding redaction rules."""
+    return _serialize_grievances_batch(db, [grievance], actor)[0]
 
 
 def _resolve_runtime_settings(request: Request) -> Settings:
@@ -171,7 +227,7 @@ def _resolve_runtime_settings(request: Request) -> Settings:
 
 @router.get("/health")
 def health_check(request: Request, db: Session = Depends(get_db)) -> dict[str, object]:
-    """Verify API readiness and active database dialect connectivity."""
+    """Verify API liveness and active database dialect connectivity."""
     active_settings = _resolve_runtime_settings(request)
     db.execute(text("SELECT 1"))
     dialect = db.bind.dialect.name if db.bind is not None else "unknown"
@@ -181,6 +237,97 @@ def health_check(request: Request, db: Session = Depends(get_db)) -> dict[str, o
         "postgres_configured": active_settings.is_postgres_configured(),
         "auth_mode": "production" if active_settings.is_production() else "development",
     }
+
+
+@router.get("/health/ready")
+def readiness_check(
+    request: Request,
+    strict: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> JSONResponse:
+    """Deep readiness probe checking DB, master tables, checkpointer, ML artifact, and RAG store.
+
+    Never exposes connection URIs, credentials, or internal stack traces.
+    """
+    active_settings = _resolve_runtime_settings(request)
+    db_ok = False
+    dialect = "unknown"
+    categories_count = 0
+    departments_count = 0
+
+    try:
+        db.execute(text("SELECT 1"))
+        dialect = db.bind.dialect.name if db.bind is not None else "unknown"
+        db_ok = True
+        categories_count = int(db.scalar(select(func.count()).select_from(CategoryMaster)) or 0)
+        departments_count = int(db.scalar(select(func.count()).select_from(Department)) or 0)
+    except Exception:
+        db_ok = False
+
+    master_data_ok = db_ok and categories_count > 0 and departments_count > 0
+
+    checkpoint_mgr = getattr(request.app.state, "checkpoint_manager", None)
+    checkpointer_status = "ready"
+    checkpointer_ok = True
+    try:
+        if checkpoint_mgr is None:
+            checkpointer_ok = False
+            checkpointer_status = "not_initialized"
+        elif active_settings.is_postgres_configured() and hasattr(checkpoint_mgr, "verify_postgres_schema"):
+            table_map = checkpoint_mgr.verify_postgres_schema()
+            checkpointer_ok = all(table_map.values())
+            checkpointer_status = "ready" if checkpointer_ok else "missing_checkpoint_tables"
+    except Exception:
+        checkpointer_ok = False
+        checkpointer_status = "unavailable"
+
+    sla_info = check_sla_model_readiness(active_settings.sla_model_path)
+    rag_info = check_rag_store_readiness(active_settings.chroma_persist_directory)
+    scheduler = getattr(request.app.state, "sla_scheduler", None)
+    scheduler_info = {
+        "enabled": active_settings.sla_sweep_enabled,
+        "runs": int(getattr(scheduler, "run_count", 0)) if scheduler is not None else 0,
+        "errors": int(getattr(scheduler, "error_count", 0)) if scheduler is not None else 0,
+    }
+
+    core_ready = (
+        db_ok
+        and master_data_ok
+        and (checkpointer_ok if active_settings.is_production() or active_settings.is_postgres_configured() else True)
+    )
+    strict_ready = core_ready and sla_info["status"] == "ready" and rag_info["status"] == "ready"
+    is_ready = strict_ready if strict else core_ready
+
+    payload = {
+        "status": "ready" if is_ready else "not_ready",
+        "auth_mode": "production" if active_settings.is_production() else "development",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "checks": {
+            "database": {
+                "status": "ready" if db_ok else "unavailable",
+                "dialect": dialect,
+                "postgres_configured": active_settings.is_postgres_configured(),
+            },
+            "master_data": {
+                "status": "ready" if master_data_ok else "unavailable",
+                "categories_count": categories_count,
+                "departments_count": departments_count,
+            },
+            "checkpointer": {
+                "status": checkpointer_status,
+                "persistent_postgres": bool(
+                    checkpoint_mgr is not None and getattr(checkpoint_mgr, "is_postgres", False)
+                ),
+            },
+            "sla_model": sla_info,
+            "rag_vector_store": rag_info,
+            "sla_scheduler": scheduler_info,
+        },
+    }
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=payload,
+    )
 
 
 @router.post("/auth/token", response_model=TokenResponse)
@@ -330,18 +477,29 @@ def create_grievance_endpoint(
 
 @router.get("/grievances", response_model=list[GrievanceDetailOut])
 def list_grievances(
+    request: Request,
     status_filter: str | None = Query(default=None, alias="status"),
     department_id: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER", "AI_SYSTEM")),
     db: Session = Depends(get_db),
 ) -> list[GrievanceDetailOut]:
+    active_settings = _resolve_runtime_settings(request)
     stmt = select(Grievance)
     if status_filter:
         stmt = stmt.where(Grievance.status == status_filter)
     if department_id:
         stmt = stmt.where(Grievance.department_id == department_id)
-    rows = db.scalars(stmt.order_by(Grievance.created_at.desc())).all()
-    return [_serialize_grievance(db, row, actor) for row in rows]
+    rows = list(
+        db.scalars(stmt.order_by(Grievance.created_at.desc()).offset(offset).limit(limit)).all()
+    )
+    return _serialize_grievances_batch(
+        db,
+        rows,
+        actor,
+        model_path=active_settings.sla_model_path,
+    )
 
 
 @router.get("/grievances/{id_or_ref}", response_model=GrievanceDetailOut)
@@ -468,13 +626,26 @@ def get_incident(
 
 @router.get("/reviews", response_model=list[HumanReviewOut])
 def list_human_reviews(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     _actor: ActorContext = Depends(require_roles("HUMAN_REVIEWER", "SUPERVISOR")),
     db: Session = Depends(get_db),
 ) -> list[HumanReviewOut]:
-    rows = db.scalars(select(HumanReview).order_by(HumanReview.created_at.desc())).all()
+    rows = list(
+        db.scalars(
+            select(HumanReview).order_by(HumanReview.created_at.desc()).offset(offset).limit(limit)
+        ).all()
+    )
+    if not rows:
+        return []
+    gids = {row.grievance_id for row in rows}
+    grievance_map: dict[str, Grievance] = {
+        g.grievance_id: g
+        for g in db.scalars(select(Grievance).where(Grievance.grievance_id.in_(gids))).all()
+    }
     result: list[HumanReviewOut] = []
     for row in rows:
-        g = db.get(Grievance, row.grievance_id)
+        g = grievance_map.get(row.grievance_id)
         if g is None:
             continue
         result.append(
@@ -538,13 +709,15 @@ def _fetch_audit_events(
     db: Session,
     entity_id: str | None = None,
     actor_type: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[AuditEventOut]:
     stmt = select(AuditEvent)
     if entity_id:
         stmt = stmt.where(AuditEvent.entity_id == entity_id)
     if actor_type:
         stmt = stmt.where(AuditEvent.actor_type == actor_type)
-    rows = db.scalars(stmt.order_by(AuditEvent.timestamp.desc())).all()
+    rows = db.scalars(stmt.order_by(AuditEvent.timestamp.desc()).offset(offset).limit(limit)).all()
     return [AuditEventOut.model_validate(r) for r in rows]
 
 
@@ -552,20 +725,24 @@ def _fetch_audit_events(
 def query_audit(
     entity_id: str | None = None,
     actor_type: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     _actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER")),
     db: Session = Depends(get_db),
 ) -> list[AuditEventOut]:
-    return _fetch_audit_events(db, entity_id=entity_id, actor_type=actor_type)
+    return _fetch_audit_events(db, entity_id=entity_id, actor_type=actor_type, limit=limit, offset=offset)
 
 
 @router.get("/audit-logs", response_model=list[AuditEventOut])
 def query_audit_logs(
     entity_id: str | None = None,
     actor_type: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     _actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER")),
     db: Session = Depends(get_db),
 ) -> list[AuditEventOut]:
-    return _fetch_audit_events(db, entity_id=entity_id, actor_type=actor_type)
+    return _fetch_audit_events(db, entity_id=entity_id, actor_type=actor_type, limit=limit, offset=offset)
 
 
 @router.get("/dashboard/sla-risk", response_model=SupervisorDashboardOut)
@@ -695,11 +872,14 @@ def get_supervisor_sla_dashboard(
                 )
             )
 
+    refs_by_incident: dict[str, list[str]] = {}
+    for g in grievances:
+        if g.root_incident_id:
+            refs_by_incident.setdefault(g.root_incident_id, []).append(g.public_reference)
+
     incident_clusters: list[IncidentClusterOut] = []
     for inc in incidents:
-        linked_refs = [
-            g.public_reference for g in grievances if g.root_incident_id == inc.incident_id
-        ]
+        linked_refs = refs_by_incident.get(inc.incident_id, [])
         incident_clusters.append(
             IncidentClusterOut(
                 root_incident_id=inc.incident_id,
@@ -773,6 +953,7 @@ def list_notifications(
     event_type: str | None = None,
     recipient_role: str | None = None,
     limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     actor: ActorContext = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ) -> list[NotificationOut]:
@@ -784,6 +965,7 @@ def list_notifications(
         event_type=event_type,
         recipient_role=recipient_role,
         limit=limit,
+        offset=offset,
     )
 
 

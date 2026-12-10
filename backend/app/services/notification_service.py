@@ -230,6 +230,7 @@ def list_authorized_notifications(
     event_type: str | None = None,
     recipient_role: str | None = None,
     limit: int = 50,
+    offset: int = 0,
 ) -> list[NotificationOut]:
     """List simulated notifications strictly scoped to the caller's RBAC and ownership."""
     stmt = (
@@ -248,7 +249,7 @@ def list_authorized_notifications(
             (Grievance.public_reference == grievance_ref) | (Grievance.grievance_id == grievance_ref)
         )
 
-    rows = db.execute(stmt.limit(max(limit * 3, 100))).all()
+    rows = db.execute(stmt.offset(max(offset, 0)).limit(max(limit * 3, 100))).all()
     items: list[NotificationOut] = []
     for notif_row, grv_row in rows:
         item = serialize_notification(notif_row, public_reference=grv_row.public_reference)

@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -102,6 +102,13 @@ class Grievance(Base):
     """Live citizen grievance records created only after explicit citizen confirmation."""
 
     __tablename__ = "grievances"
+    __table_args__ = (
+        Index("ix_grievances_created_at", "created_at"),
+        Index("ix_grievances_status_created_at", "status", "created_at"),
+        Index("ix_grievances_dept_created_at", "department_id", "created_at"),
+        Index("ix_grievances_status_due_at", "status", "due_at"),
+        Index("ix_grievances_dup_scan", "sensitive", "identity_hiding", "created_at"),
+    )
 
     grievance_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     public_reference: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
@@ -140,6 +147,9 @@ class StatusHistory(Base):
     """Per-grievance status history preserved independently even when linked to an incident."""
 
     __tablename__ = "status_history"
+    __table_args__ = (
+        Index("ix_status_history_grievance_created_at", "grievance_id", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     grievance_id: Mapped[str] = mapped_column(
@@ -157,6 +167,10 @@ class CaseLink(Base):
     """Explainable duplicate/related ticket linkage preserving individual complaint records."""
 
     __tablename__ = "case_links"
+    __table_args__ = (
+        Index("ix_case_links_related_grievance_id", "related_grievance_id"),
+        Index("ix_case_links_root_incident_id", "root_incident_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     grievance_id: Mapped[str] = mapped_column(String(36), ForeignKey("grievances.grievance_id"), nullable=False, index=True)
@@ -187,6 +201,9 @@ class SlaPrediction(Base):
     """Explainable SLA risk assessment records."""
 
     __tablename__ = "sla_predictions"
+    __table_args__ = (
+        Index("ix_sla_predictions_grievance_created_at", "grievance_id", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     grievance_id: Mapped[str] = mapped_column(String(36), ForeignKey("grievances.grievance_id"), nullable=False, index=True)
@@ -202,6 +219,9 @@ class Escalation(Base):
     """Proactive pre-deadline SLA escalation alerts for supervisors."""
 
     __tablename__ = "escalations"
+    __table_args__ = (
+        Index("ix_escalations_grievance_created_at", "grievance_id", "created_at"),
+    )
 
     escalation_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     grievance_id: Mapped[str] = mapped_column(String(36), ForeignKey("grievances.grievance_id"), nullable=False, index=True)
@@ -215,6 +235,9 @@ class HumanReview(Base):
     """Restricted human-in-the-loop review tasks for sensitive, masked, or uncertain cases."""
 
     __tablename__ = "human_reviews"
+    __table_args__ = (
+        Index("ix_human_reviews_created_at", "created_at"),
+    )
 
     review_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     grievance_id: Mapped[str] = mapped_column(String(36), ForeignKey("grievances.grievance_id"), nullable=False, index=True)
@@ -230,6 +253,10 @@ class Notification(Base):
     """Mock notification sink records with redacted payloads for identity-hiding compliance."""
 
     __tablename__ = "notifications"
+    __table_args__ = (
+        Index("ix_notifications_created_at", "created_at"),
+        Index("ix_notifications_grievance_created_at", "grievance_id", "created_at"),
+    )
 
     notification_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     grievance_id: Mapped[str] = mapped_column(String(36), ForeignKey("grievances.grievance_id"), nullable=False, index=True)
@@ -243,6 +270,10 @@ class AuditEvent(Base):
     """Immutable audit trail for AI_SYSTEM and human actor state transitions."""
 
     __tablename__ = "audit_events"
+    __table_args__ = (
+        Index("ix_audit_events_entity_timestamp", "entity_id", "timestamp"),
+        Index("ix_audit_events_action_entity", "action", "entity_id"),
+    )
 
     event_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     actor_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
@@ -265,6 +296,9 @@ class IntakeSession(Base):
     """Server-owned mapping between intake workflow threads and verified citizen sessions."""
 
     __tablename__ = "intake_sessions"
+    __table_args__ = (
+        Index("ix_intake_sessions_expires_at", "expires_at"),
+    )
 
     request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     citizen_session_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)

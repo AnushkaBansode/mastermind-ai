@@ -1,0 +1,53 @@
+warning: in the working copy of 'backend/app/agents/intake_state.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/app/api/routes.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/app/core/config.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/app/core/security.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/app/db/checkpointer.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/app/main.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/app/schemas/api_models.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/app/services/grievance_service.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/app/services/llm_client.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/requirements.txt', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/components/common/StatusBadges.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/components/explainability/ExplainabilityWidgets.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/components/layout/AppShell.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/components/sla/SlaRiskCard.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/i18n/en.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/i18n/hi.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/i18n/mr.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/pages/CitizenIntakePage.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/pages/CitizenTrackingPage.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/pages/OfficerDashboardPage.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/pages/ReviewerQueuePage.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/pages/SupervisorDashboardPage.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/services/apiClient.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/services/grievanceService.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/src/types/grievance.ts', LF will be replaced by CRLF the next time Git touches it
+ .env.example                                       |  29 [32m+[m[31m-[m
+ README.md                                          |  37 [32m+[m[31m-[m
+ backend/app/agents/intake_state.py                 |  78 [32m++++[m
+ backend/app/api/routes.py                          | 379 [32m++++++++++++++++[m[31m-[m
+ backend/app/core/config.py                         | 101 [32m++++[m[31m-[m
+ backend/app/core/security.py                       | 181 [32m+++++++[m[31m-[m
+ backend/app/db/checkpointer.py                     |   5 [32m+[m[31m-[m
+ backend/app/main.py                                |  75 [32m+++[m[31m-[m
+ backend/app/schemas/api_models.py                  |  86 [32m+++[m[31m-[m
+ backend/app/services/grievance_service.py          |  92 [32m+++[m[31m-[m
+ backend/app/services/llm_client.py                 |  77 [32m+++[m[31m-[m
+ backend/requirements.txt                           |   5 [32m+[m
+ frontend/src/components/common/StatusBadges.tsx    |  22 [32m+[m
+ .../explainability/ExplainabilityWidgets.tsx       |  23 [32m+[m[31m-[m
+ frontend/src/components/layout/AppShell.tsx        |  88 [32m+++[m[31m-[m
+ frontend/src/components/sla/SlaRiskCard.tsx        |  14 [32m+[m[31m-[m
+ frontend/src/i18n/en.ts                            |  47 [32m++[m[31m-[m
+ frontend/src/i18n/hi.ts                            |  47 [32m++[m[31m-[m
+ frontend/src/i18n/mr.ts                            |  47 [32m++[m[31m-[m
+ frontend/src/pages/CitizenIntakePage.tsx           | 206 [32m++++++++[m[31m-[m
+ frontend/src/pages/CitizenTrackingPage.tsx         |  91 [32m+++[m[31m-[m
+ frontend/src/pages/OfficerDashboardPage.tsx        | 105 [32m++++[m[31m-[m
+ frontend/src/pages/ReviewerQueuePage.tsx           |  46 [32m+[m[31m-[m
+ frontend/src/pages/SupervisorDashboardPage.tsx     | 168 [32m+++++++[m[31m-[m
+ frontend/src/services/apiClient.ts                 | 355 [32m+++++++++++++++[m[31m-[m
+ frontend/src/services/grievanceService.ts          | 470 [32m+++++++++++++++++++[m[31m--[m
+ frontend/src/types/grievance.ts                    |  88 [32m+++[m[31m-[m
+ 27 files changed, 2774 insertions(+), 188 deletions(-)

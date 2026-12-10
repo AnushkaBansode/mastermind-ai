@@ -410,6 +410,97 @@ def detect_and_group_duplicates(
     return output_candidates
 
 
+def build_duplicate_candidates_payload_batch(
+    db: Session,
+    *,
+    grievances: list[Grievance],
+    actor_type: str | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Batch-load CaseLink rows and related grievances in 2 queries (eliminating N+1 lookups)."""
+    result_map: dict[str, list[dict[str, Any]]] = {g.grievance_id: [] for g in grievances}
+    if not grievances:
+        return result_map
+
+    is_privileged = actor_type in {"OFFICER", "SUPERVISOR", "HUMAN_REVIEWER"}
+    eligible_ids = [
+        g.grievance_id
+        for g in grievances
+        if is_privileged or not (g.sensitive or g.identity_hiding)
+    ]
+    if not eligible_ids:
+        return result_map
+
+    links = list(
+        db.scalars(
+            select(CaseLink)
+            .where(
+                or_(
+                    CaseLink.grievance_id.in_(eligible_ids),
+                    CaseLink.related_grievance_id.in_(eligible_ids),
+                )
+            )
+            .order_by(CaseLink.similarity_score.desc())
+        ).all()
+    )
+    if not links:
+        return result_map
+
+    eligible_set = set(eligible_ids)
+    grievance_map: dict[str, Grievance] = {g.grievance_id: g for g in grievances}
+    missing_other_ids: set[str] = set()
+    for link in links:
+        if link.grievance_id in eligible_set and link.related_grievance_id not in grievance_map:
+            missing_other_ids.add(link.related_grievance_id)
+        if link.related_grievance_id in eligible_set and link.grievance_id not in grievance_map:
+            missing_other_ids.add(link.grievance_id)
+
+    if missing_other_ids:
+        for other_row in db.scalars(select(Grievance).where(Grievance.grievance_id.in_(missing_other_ids))).all():
+            grievance_map[other_row.grievance_id] = other_row
+
+    seen_pairs: dict[str, set[str]] = {gid: set() for gid in eligible_ids}
+    for link in links:
+        matched_pairs: list[tuple[str, str]] = []
+        if link.grievance_id in eligible_set:
+            matched_pairs.append((link.grievance_id, link.related_grievance_id))
+        if link.related_grievance_id in eligible_set and link.related_grievance_id != link.grievance_id:
+            matched_pairs.append((link.related_grievance_id, link.grievance_id))
+
+        for target_id, other_id in matched_pairs:
+            if other_id in seen_pairs[target_id]:
+                continue
+            target_g = grievance_map.get(target_id)
+            other_g = grievance_map.get(other_id)
+            if target_g is None or other_g is None:
+                continue
+            if (other_g.sensitive or other_g.identity_hiding) and not is_privileged:
+                continue
+            seen_pairs[target_id].add(other_id)
+            _, loc_match = compute_geographical_similarity(
+                target_g.broad_location_taluka,
+                target_g.broad_location_locality,
+                other_g.broad_location_taluka,
+                other_g.broad_location_locality,
+            )
+            _, time_match, _ = compute_temporal_similarity(
+                target_g.created_at,
+                other_g.created_at,
+            )
+            result_map[target_id].append(
+                DuplicateCandidateOut(
+                    grievance_id=other_g.grievance_id,
+                    public_reference=other_g.public_reference,
+                    similarity_score=round(float(link.similarity_score), 4),
+                    locality_match=loc_match,
+                    time_window_match=time_match,
+                    combined_score=round(float(link.similarity_score), 4),
+                    root_incident_id=link.root_incident_id or target_g.root_incident_id,
+                    explanation=link.explanation,
+                ).model_dump()
+            )
+    return result_map
+
+
 def build_duplicate_candidates_payload_for_grievance(
     db: Session,
     *,
@@ -417,64 +508,11 @@ def build_duplicate_candidates_payload_for_grievance(
     actor_type: str | None = None,
 ) -> list[dict[str, Any]]:
     """Load persisted CaseLink rows in either direction without exposing sensitive cases."""
-    is_privileged = actor_type in {"OFFICER", "SUPERVISOR", "HUMAN_REVIEWER"}
-    if (grievance.sensitive or grievance.identity_hiding) and not is_privileged:
-        return []
-
-    links = list(
-        db.scalars(
-            select(CaseLink)
-            .where(
-                or_(
-                    CaseLink.grievance_id == grievance.grievance_id,
-                    CaseLink.related_grievance_id == grievance.grievance_id,
-                )
-            )
-            .order_by(CaseLink.similarity_score.desc())
-        ).all()
-    )
-    if not links:
-        return []
-
-    seen_other_ids: set[str] = set()
-    results: list[dict[str, Any]] = []
-    for link in links:
-        other_id = (
-            link.related_grievance_id
-            if link.grievance_id == grievance.grievance_id
-            else link.grievance_id
-        )
-        if other_id in seen_other_ids:
-            continue
-        other = db.get(Grievance, other_id)
-        if other is None:
-            continue
-        if (other.sensitive or other.identity_hiding) and not is_privileged:
-            continue
-        seen_other_ids.add(other_id)
-        _, loc_match = compute_geographical_similarity(
-            grievance.broad_location_taluka,
-            grievance.broad_location_locality,
-            other.broad_location_taluka,
-            other.broad_location_locality,
-        )
-        _, time_match, _ = compute_temporal_similarity(
-            grievance.created_at,
-            other.created_at,
-        )
-        results.append(
-            DuplicateCandidateOut(
-                grievance_id=other.grievance_id,
-                public_reference=other.public_reference,
-                similarity_score=round(float(link.similarity_score), 4),
-                locality_match=loc_match,
-                time_window_match=time_match,
-                combined_score=round(float(link.similarity_score), 4),
-                root_incident_id=link.root_incident_id or grievance.root_incident_id,
-                explanation=link.explanation,
-            ).model_dump()
-        )
-    return results
+    return build_duplicate_candidates_payload_batch(
+        db,
+        grievances=[grievance],
+        actor_type=actor_type,
+    ).get(grievance.grievance_id, [])
 
 
 def duplicate_detection_node(

@@ -1,0 +1,31 @@
+# Git & IDE
+.git/
+.gitignore
+.vscode/
+.idea/
+3.4-5.1*
+
+# Python local artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+*.log
+
+# Environment secrets — NEVER bake .env files into images
+.env
+.env.*
+!.env.example
+
+# Frontend build outputs & dependencies (built in dedicated frontend image)
+frontend/
+node_modules/
+
+# Local SQLite databases & runtime-persisted volumes
+data/processed/
+data/chroma/
+data/models/
+*.db
+tests/
