@@ -44,11 +44,15 @@ class IntakeState(TypedDict, total=False):
     language_hint: SupportedLanguage
     detected_language: SupportedLanguage
 
-    # Text & Privacy Metadata (no raw audio bytes)
+    # Language & Privacy Metadata (no raw audio bytes)
     original_text: str
     transcript: str | None
     normalised_text: str
     redacted_preview: str
+    is_code_mixed: bool
+    detected_languages: list[SupportedLanguage]
+    language_confidence: float
+    language_fallback_used: bool
 
     # Structured Extracted Draft
     category_id: str | None
@@ -140,6 +144,10 @@ def sanitize_state_for_trace(state: IntakeState) -> dict[str, Any]:
         "request_id": state.get("request_id"),
         "intake_mode": state.get("intake_mode"),
         "language": state.get("detected_language") or state.get("language_hint"),
+        "is_code_mixed": bool(state.get("is_code_mixed", False)),
+        "detected_languages": list(state.get("detected_languages") or []),
+        "language_confidence": state.get("language_confidence"),
+        "language_fallback_used": bool(state.get("language_fallback_used", False)),
         "category_id": state.get("category_id"),
         "urgency": state.get("urgency"),
         "confidence": state.get("confidence"),
@@ -179,6 +187,10 @@ def build_initial_intake_state(
         transcript=transcript,
         normalised_text="",
         redacted_preview=mask_pii_text(original_text)[:240],
+        is_code_mixed=False,
+        detected_languages=[language_hint],
+        language_confidence=0.0,
+        language_fallback_used=False,
         category_id=None,
         category_label="",
         subcategory_label="",

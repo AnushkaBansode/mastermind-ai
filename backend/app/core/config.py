@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     supabase_anon_key: str = ""
     chroma_persist_directory: str = "./data/chroma"
     gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
     langsmith_tracing: bool = False
     langsmith_api_key: str = ""
     langsmith_project: str = "mastermind-ai"
