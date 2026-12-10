@@ -5,13 +5,23 @@ from typing import Any, Callable, TypeVar
 
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.config import Settings, settings
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+
+class GeminiTranscriptionSchema(BaseModel):
+    """Strict structured response for audio speech-to-text transcription."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    transcript: str = Field(min_length=1, max_length=5000)
+    detected_language: str = "en"
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
 
 
 class GeminiUnavailableError(RuntimeError):
@@ -107,3 +117,68 @@ class GeminiStructuredClient:
             return response_schema.model_validate_json(raw_text)
         except ValidationError as exc:
             raise GeminiMalformedResponseError("Gemini JSON response failed schema validation.") from exc
+
+    def transcribe_audio(
+        self,
+        *,
+        audio_bytes: bytes,
+        mime_type: str,
+        language_hint: str = "en",
+        allow_external: bool = True,
+    ) -> GeminiTranscriptionSchema:
+        """Transcribe multilingual speech (Marathi, Hindi, English) via Gemini audio input.
+
+        Never persists or logs raw audio bytes, and blocks external upload when allow_external=False.
+        """
+        if not allow_external:
+            raise GeminiUnavailableError(
+                "External audio transcription is blocked for sensitive or identity-hiding complaints."
+            )
+        if not audio_bytes:
+            raise ValueError("Audio payload cannot be empty.")
+
+        client = self._build_client()
+        audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)
+        instruction = (
+            "You are a faithful multilingual speech-to-text transcriber supporting Marathi, Hindi, English, "
+            "and code-mixed speech. Transcribe verbatim only what was spoken. Never invent locations, dates, "
+            "names, phone numbers, or details not heard in the audio. Return JSON matching GeminiTranscriptionSchema."
+        )
+        prompt = (
+            f"Transcribe the attached citizen grievance audio accurately. "
+            f"Preferred script hint (use native script or spoken words as appropriate): {language_hint}."
+        )
+        config = types.GenerateContentConfig(
+            system_instruction=instruction,
+            temperature=0.0,
+            response_mime_type="application/json",
+            response_schema=GeminiTranscriptionSchema,
+        )
+
+        try:
+            response = client.models.generate_content(
+                model=self._settings.gemini_model,
+                contents=[audio_part, prompt],
+                config=config,
+            )
+        except GeminiUnavailableError:
+            raise
+        except Exception as exc:
+            logger.warning("Gemini audio STT call failed (%s); fallback required.", type(exc).__name__)
+            raise GeminiInvocationError(f"Gemini audio transcription failed: {type(exc).__name__}") from exc
+
+        parsed = getattr(response, "parsed", None)
+        if parsed is not None:
+            try:
+                return GeminiTranscriptionSchema.model_validate(parsed)
+            except ValidationError as exc:
+                raise GeminiMalformedResponseError("Gemini transcription payload failed validation.") from exc
+
+        raw_text = (getattr(response, "text", None) or "").strip()
+        if not raw_text:
+            raise GeminiMalformedResponseError("Gemini returned an empty transcription.")
+
+        try:
+            return GeminiTranscriptionSchema.model_validate_json(raw_text)
+        except ValidationError as exc:
+            raise GeminiMalformedResponseError("Gemini transcription JSON failed validation.") from exc

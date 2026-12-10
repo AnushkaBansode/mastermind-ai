@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
+import { ApiError, getActiveIntakeRequestId, setActiveIntakeRequestId } from '../services/apiClient';
 import { grievanceService } from '../services/grievanceService';
 import type {
   CategoryMasterRecord,
@@ -27,7 +28,11 @@ import {
   StatusChip,
 } from '../components/common/StatusBadges';
 import { VoiceCapturePanel } from '../components/intake/VoiceCapturePanel';
-import { AgentPipelineView } from '../components/explainability/ExplainabilityWidgets';
+import {
+  AgentPipelineView,
+  DuplicateClusterCard,
+  PrecedentEvidenceList,
+} from '../components/explainability/ExplainabilityWidgets';
 import {
   HeadingStarAccent,
   HeroConstellationCorner,
@@ -53,6 +58,9 @@ export function CitizenIntakePage() {
   const [createdCase, setCreatedCase] = useState<GrievanceCase | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
+  const [isClarifying, setIsClarifying] = useState(false);
+  const [clarificationReply, setClarificationReply] = useState('');
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -60,7 +68,30 @@ export function CitizenIntakePage() {
       .listCategories()
       .then(setCategories)
       .catch(() => setCategories([]));
-  }, []);
+
+    const activeRequestId = getActiveIntakeRequestId();
+    if (activeRequestId) {
+      grievanceService
+        .getIntakeSession(activeRequestId)
+        .then((restored) => {
+          if (restored.status === 'SUBMITTED') {
+            setActiveIntakeRequestId(null);
+            return;
+          }
+          setDraftResponse(restored);
+          setEditableDraft({ ...restored.draft });
+          setExplicitlyConfirmed(false);
+          setStage('review');
+          setSessionNotice(t.intake.sessionRestoredNotice);
+        })
+        .catch((err) => {
+          setActiveIntakeRequestId(null);
+          if (err instanceof ApiError && err.status === 410) {
+            setErrorMessage(t.intake.sessionExpiredError);
+          }
+        });
+    }
+  }, [t.intake.sessionExpiredError, t.intake.sessionRestoredNotice]);
 
   const handleAnalyze = async (e: FormEvent) => {
     e.preventDefault();
@@ -76,20 +107,61 @@ export function CitizenIntakePage() {
     }
 
     setIsLoading(true);
+    setSessionNotice(null);
     try {
       const response =
         mode === 'text'
           ? await grievanceService.parseTextIntake(rawText, language)
           : await grievanceService.parseVoiceIntake(capturedAudio, voiceTranscript, language);
 
+      if (response.transcript) {
+        setVoiceTranscript(response.transcript);
+      }
       setDraftResponse(response);
       setEditableDraft({ ...response.draft });
+      setClarificationReply('');
       setExplicitlyConfirmed(false);
       setStage('review');
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to analyze complaint.');
+      if (err instanceof ApiError && err.status === 410) {
+        setActiveIntakeRequestId(null);
+        setErrorMessage(t.intake.sessionExpiredError);
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to analyze complaint.');
+      }
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleClarifySubmit = async () => {
+    if (!draftResponse) return;
+    setErrorMessage(null);
+    if (!clarificationReply.trim()) {
+      setErrorMessage(t.intake.clarifyValidationEmpty);
+      return;
+    }
+
+    setIsClarifying(true);
+    try {
+      const updated = await grievanceService.submitClarification(
+        draftResponse.request_id,
+        clarificationReply.trim()
+      );
+      setDraftResponse(updated);
+      setEditableDraft({ ...updated.draft });
+      setClarificationReply('');
+      setSessionNotice(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 410) {
+        setActiveIntakeRequestId(null);
+        setStage('input');
+        setErrorMessage(t.intake.sessionExpiredError);
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to process clarification.');
+      }
+    } finally {
+      setIsClarifying(false);
     }
   };
 
@@ -132,19 +204,28 @@ export function CitizenIntakePage() {
       setCreatedCase(submitted);
       setStage('receipt');
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Submission failed.');
+      if (err instanceof ApiError && err.status === 410) {
+        setActiveIntakeRequestId(null);
+        setStage('input');
+        setErrorMessage(t.intake.sessionExpiredError);
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : 'Submission failed.');
+      }
     } finally {
       setIsLoading(false);
     }
   };
 
   const resetAll = () => {
+    setActiveIntakeRequestId(null);
     setStage('input');
     setRawText('');
     setVoiceTranscript('');
     setCapturedAudio(null);
     setDraftResponse(null);
     setEditableDraft(null);
+    setClarificationReply('');
+    setSessionNotice(null);
     setExplicitlyConfirmed(false);
     setCreatedCase(null);
     setErrorMessage(null);
@@ -202,6 +283,15 @@ export function CitizenIntakePage() {
           })}
         </ol>
       </section>
+
+      {sessionNotice ? (
+        <div
+          role="status"
+          className="rounded-xl border border-[#A78BFA]/45 bg-[#A78BFA]/10 px-4 py-2.5 text-xs font-medium text-[#171B3D] dark:border-[#A78BFA]/40 dark:bg-[#231C4D]/60 dark:text-[#F5F3FF]"
+        >
+          {sessionNotice}
+        </div>
+      ) : null}
 
       {errorMessage ? (
         <div
@@ -305,7 +395,82 @@ export function CitizenIntakePage() {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <ConfidenceBadge confidence={draftResponse.confidence} />
+              {draftResponse.clarification_required ? (
+                <span className="rounded-full border border-amber-400/60 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 dark:border-amber-500/45 dark:bg-amber-950/50 dark:text-amber-200">
+                  {t.intake.clarificationPendingBadge}
+                </span>
+              ) : draftResponse.clarification_complete ? (
+                <span className="rounded-full border border-emerald-400/50 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-950/50 dark:text-emerald-200">
+                  {t.intake.clarificationCompleteBadge}
+                </span>
+              ) : null}
               <AiRecommendationTag />
+            </div>
+          </div>
+
+          {draftResponse.policy?.human_review_required ? (
+            <div
+              role="status"
+              className="rounded-xl border border-rose-400/55 bg-rose-50/90 p-3.5 text-xs dark:border-rose-500/45 dark:bg-rose-950/45"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-rose-900 dark:text-rose-200">
+                  {t.intake.humanReviewNoticeTitle}
+                </span>
+                {draftResponse.policy.identity_hiding ? (
+                  <SensitiveLockBadge label={t.tracking.privacyMaskBadge} />
+                ) : null}
+              </div>
+              <p className="mt-1 text-rose-800 dark:text-rose-200/90">
+                {draftResponse.policy.explanation || t.intake.humanReviewNoticeBody}
+              </p>
+            </div>
+          ) : null}
+
+          {draftResponse.simulated_notification ? (
+            <div
+              role="status"
+              className="rounded-xl border border-[#A78BFA]/45 bg-[#A78BFA]/10 px-4 py-2.5 text-xs font-medium text-[#171B3D] dark:border-[#A78BFA]/40 dark:bg-[#231C4D]/60 dark:text-[#F5F3FF]"
+            >
+              {draftResponse.simulated_notification}
+            </div>
+          ) : null}
+
+          <div className="midnights-subcard grid gap-3 rounded-xl p-4 text-xs sm:grid-cols-2">
+            <div>
+              <span className="text-[#171B3D]/65 dark:text-[#D8DCEB]/70">{t.intake.originalTextLabel}</span>
+              <p className="mt-0.5 font-medium text-[#0B1026] dark:text-[#F5F3FF]">
+                {draftResponse.original_text}
+              </p>
+            </div>
+            <div>
+              <span className="text-[#171B3D]/65 dark:text-[#D8DCEB]/70">{t.intake.normalisedTextLabel}</span>
+              <p className="mt-0.5 font-medium text-[#0B1026] dark:text-[#F5F3FF]">
+                {draftResponse.normalised_text || '—'}
+              </p>
+            </div>
+            <div>
+              <span className="text-[#171B3D]/65 dark:text-[#D8DCEB]/70">{t.intake.fieldLanguage}</span>
+              <p className="mt-0.5 font-semibold uppercase text-[#0B1026] dark:text-[#F5F3FF]">
+                {draftResponse.language}
+                {draftResponse.is_code_mixed ? ` · ${t.intake.codeMixedTag}` : ''}
+              </p>
+            </div>
+            <div>
+              <span className="text-[#171B3D]/65 dark:text-[#D8DCEB]/70">
+                {t.intake.classificationConfidenceLabel}
+              </span>
+              <p className="mt-0.5 font-semibold text-[#0B1026] dark:text-[#F5F3FF]">
+                {Math.round(
+                  (draftResponse.classification?.classification_confidence ?? draftResponse.confidence) * 100
+                )}
+                %
+                {draftResponse.classification?.classification_uncertain ? (
+                  <span className="ml-2 font-medium text-amber-700 dark:text-amber-300">
+                    ({t.intake.classificationUncertainBadge})
+                  </span>
+                ) : null}
+              </p>
             </div>
           </div>
 
@@ -326,6 +491,26 @@ export function CitizenIntakePage() {
                   <li key={q}>{q}</li>
                 ))}
               </ul>
+              {draftResponse.clarification_required ? (
+                <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    aria-label={t.intake.clarifyPlaceholder}
+                    value={clarificationReply}
+                    onChange={(e) => setClarificationReply(e.target.value)}
+                    placeholder={t.intake.clarifyPlaceholder}
+                    className="flex-1 rounded-lg border border-amber-400/60 bg-white px-3 py-2 text-xs text-[#0B1026] focus:border-[#A78BFA] focus:outline-none dark:border-amber-500/40 dark:bg-[#0B1026]/85 dark:text-[#F5F3FF]"
+                  />
+                  <button
+                    type="button"
+                    disabled={isClarifying || isLoading}
+                    onClick={handleClarifySubmit}
+                    className="rounded-lg border border-amber-500/60 bg-[#171B3D] px-3.5 py-2 text-xs font-semibold text-[#F5F3FF] transition-colors hover:bg-[#23295C] disabled:opacity-60 dark:bg-[#A78BFA] dark:text-[#0B1026]"
+                  >
+                    {isClarifying ? t.intake.clarifyingButton : t.intake.clarifySubmitButton}
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -343,6 +528,7 @@ export function CitizenIntakePage() {
                 onChange={(e) => handleCategoryChange(e.target.value)}
                 className="w-full rounded-xl border border-[#818CF8]/35 bg-white px-3.5 py-2.5 text-sm text-[#0B1026] focus:border-[#A78BFA] focus:outline-none dark:border-[#A78BFA]/30 dark:bg-[#0B1026]/90 dark:text-[#F5F3FF]"
               >
+                <option value="">{t.intake.unresolvedCategoryOption}</option>
                 {categories.map((cat) => (
                   <option key={cat.category_id} value={cat.category_id}>
                     {cat.category} — {cat.subcategory}
@@ -480,6 +666,9 @@ export function CitizenIntakePage() {
                 <p className="mt-0.5 font-mono text-2xl font-bold text-[#0B1026] dark:text-[#A78BFA]">
                   {createdCase.public_reference}
                 </p>
+                <p className="mt-1 font-mono text-[11px] text-[#171B3D]/65 dark:text-[#D8DCEB]/70">
+                  ID: {createdCase.grievance_id}
+                </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -535,6 +724,15 @@ export function CitizenIntakePage() {
             steps={createdCase.workflow_trace}
             langsmithUrl={createdCase.langsmith_trace_url}
           />
+          {createdCase.precedents.length > 0 ? (
+            <PrecedentEvidenceList precedents={createdCase.precedents} />
+          ) : null}
+          {createdCase.root_incident_id || createdCase.duplicate_candidates.length > 0 ? (
+            <DuplicateClusterCard
+              rootIncidentId={createdCase.root_incident_id}
+              candidates={createdCase.duplicate_candidates}
+            />
+          ) : null}
         </div>
       ) : null}
     </div>

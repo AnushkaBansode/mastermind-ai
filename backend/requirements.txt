@@ -18,3 +18,8 @@ google-genai>=3.8.0,<4.0.0
 langsmith>=0.16.0,<1.0.0
 # Pinned below 1.13.x: ormsgpack 1.13.1 triggers Windows Application Control DLL block on Python 3.13
 ormsgpack==1.12.2
+# Layer 4: Predictive Intelligence & Local RAG (pinned for Windows Application Control DLL compatibility on Python 3.13)
+scikit-learn==1.6.1
+scipy==1.15.2
+joblib>=1.4.2,<2.0.0
+chromadb>=1.5.0,<2.0.0

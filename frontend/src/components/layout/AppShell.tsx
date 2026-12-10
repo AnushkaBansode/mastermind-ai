@@ -1,9 +1,11 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import {
   Activity,
   FilePlus2,
   Globe,
+  KeyRound,
+  LogOut,
   Menu,
   Moon,
   SearchCheck,
@@ -14,7 +16,16 @@ import {
 } from 'lucide-react';
 import { LANGUAGE_OPTIONS, useLanguage } from '../../context/LanguageContext';
 import { useTheme } from '../../context/ThemeContext';
-import type { SupportedLanguage } from '../../types/grievance';
+import {
+  getAnyCachedStaffSession,
+  getBackendAuthMode,
+  logoutStaffAccount,
+  STAFF_AUTH_CHANGED_EVENT,
+  STAFF_AUTH_REQUIRED_EVENT,
+  type StoredStaffSession,
+} from '../../services/apiClient';
+import type { BackendAuthMode, StaffRole, SupportedLanguage } from '../../types/grievance';
+import { StaffLoginModal } from '../auth/StaffLoginModal';
 import { ChessEmblem, DemoNoticeBanner } from '../common/StatusBadges';
 import { CelestialSkyOverlay, DiamondStar } from '../common/CelestialDecor';
 
@@ -23,6 +34,36 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { theme, toggleTheme } = useTheme();
   const location = useLocation();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<BackendAuthMode>('unknown');
+  const [staffSession, setStaffSession] = useState<StoredStaffSession | null>(() =>
+    getAnyCachedStaffSession()
+  );
+  const [loginModalOpen, setLoginModalOpen] = useState(false);
+  const [requestedRole, setRequestedRole] = useState<StaffRole>('OFFICER');
+
+  useEffect(() => {
+    let active = true;
+    void getBackendAuthMode().then((mode) => {
+      if (active) setAuthMode(mode);
+    });
+
+    const onAuthRequired = (event: Event) => {
+      const detail = (event as CustomEvent<{ role?: StaffRole }>).detail;
+      if (detail?.role) setRequestedRole(detail.role);
+      setLoginModalOpen(true);
+    };
+    const onAuthChanged = () => {
+      setStaffSession(getAnyCachedStaffSession());
+    };
+
+    window.addEventListener(STAFF_AUTH_REQUIRED_EVENT, onAuthRequired);
+    window.addEventListener(STAFF_AUTH_CHANGED_EVENT, onAuthChanged);
+    return () => {
+      active = false;
+      window.removeEventListener(STAFF_AUTH_REQUIRED_EVENT, onAuthRequired);
+      window.removeEventListener(STAFF_AUTH_CHANGED_EVENT, onAuthChanged);
+    };
+  }, []);
 
   const citizenLinks = [
     { to: '/', label: t.nav.citizenIntake, icon: FilePlus2 },
@@ -97,6 +138,43 @@ export function AppShell({ children }: { children: ReactNode }) {
                 ))}
               </select>
             </div>
+
+            {staffSession ? (
+              <div className="hidden items-center gap-1.5 rounded-lg border border-[#A78BFA]/40 bg-[#171B3D]/5 px-2.5 py-1 text-xs font-medium text-[#0B1026] sm:inline-flex dark:bg-[#171B3D]/90 dark:text-[#F5F3FF]">
+                <span className="truncate max-w-[140px]">
+                  {t.auth.signedInBadgePrefix} {staffSession.actorId}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => logoutStaffAccount()}
+                  title={t.auth.signOutBtn}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-[#4C1D95] hover:bg-[#A78BFA]/20 dark:text-[#A78BFA]"
+                >
+                  <LogOut className="h-3 w-3" aria-hidden="true" />
+                  <span>{t.auth.signOutBtn}</span>
+                </button>
+              </div>
+            ) : authMode === 'production' ||
+              location.pathname.startsWith('/officer') ||
+              location.pathname.startsWith('/supervisor') ||
+              location.pathname.startsWith('/reviewer') ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const defaultRole: StaffRole = location.pathname.startsWith('/supervisor')
+                    ? 'SUPERVISOR'
+                    : location.pathname.startsWith('/reviewer')
+                      ? 'HUMAN_REVIEWER'
+                      : 'OFFICER';
+                  setRequestedRole(defaultRole);
+                  setLoginModalOpen(true);
+                }}
+                className="hidden items-center gap-1.5 rounded-lg border border-[#818CF8]/35 bg-white/90 px-2.5 py-1.5 text-xs font-semibold text-[#171B3D] transition-all hover:border-[#A78BFA] sm:inline-flex dark:border-[#A78BFA]/30 dark:bg-[#171B3D]/90 dark:text-[#F5F3FF]"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-[#818CF8] dark:text-[#A78BFA]" aria-hidden="true" />
+                <span>{t.auth.staffSignInBtn}</span>
+              </button>
+            ) : null}
 
             {/* Midnight Dark / Light Toggle */}
             <button
@@ -234,6 +312,12 @@ export function AppShell({ children }: { children: ReactNode }) {
           <span>{t.banners.simulatedChannelNote}</span>
         </div>
       </footer>
+
+      <StaffLoginModal
+        isOpen={loginModalOpen}
+        defaultRole={requestedRole}
+        onClose={() => setLoginModalOpen(false)}
+      />
     </div>
   );
 }

@@ -1,9 +1,9 @@
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.core.security import ActorRole
+from app.core.security import ActorRole, StaffRole
 
 
 class TokenRequest(BaseModel):
@@ -13,11 +13,32 @@ class TokenRequest(BaseModel):
     session_id: str | None = None
 
 
+class StaffLoginRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=80)
+    password: str = Field(min_length=1, max_length=256)
+    role: StaffRole
+    department_id: str | None = Field(default=None, max_length=16)
+
+
+class CitizenSessionRequest(BaseModel):
+    language_hint: Literal["en", "mr", "hi"] | None = None
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     actor_type: ActorRole
     actor_id: str
+    department_id: str | None = None
+    session_id: str | None = None
+    expires_in_seconds: int = 3600
+
+
+class ActorIdentityOut(BaseModel):
+    actor_type: ActorRole
+    actor_id: str
+    department_id: str | None = None
+    session_id: str | None = None
 
 
 class DepartmentOut(BaseModel):
@@ -147,10 +168,15 @@ class NotificationOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     notification_id: str
+    grievance_id: str | None = None
     channel: str
     payload_redacted: str
     simulated_status: str
     created_at: datetime
+    event_type: str = "STATUS_CHANGED"
+    recipient_role: str = "CITIZEN"
+    public_reference: str | None = None
+    is_simulated: bool = True
 
 
 class AuditEventOut(BaseModel):
@@ -182,7 +208,10 @@ class GrievanceDetailOut(BaseModel):
     ai_summary: str | None
     language: str
     category_id: str | None
+    category_label: str = ""
+    subcategory_label: str = ""
     department_id: str | None
+    department_name: str = ""
     assignee_id: str | None
     broad_location_taluka: str
     broad_location_locality: str
@@ -200,6 +229,9 @@ class GrievanceDetailOut(BaseModel):
     resolved_at: datetime | None
     status_history: list[StatusHistoryOut]
     notifications: list[NotificationOut]
+    precedents: list[dict[str, Any]] = Field(default_factory=list)
+    duplicate_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    sla_prediction: dict[str, Any] | None = None
 
 
 class HumanReviewOut(BaseModel):
@@ -227,3 +259,53 @@ class IncidentOut(BaseModel):
     first_seen_at: datetime
     last_seen_at: datetime
     linked_references: list[str]
+
+
+class DepartmentWorkloadOut(BaseModel):
+    department_id: str
+    department_name: str
+    open_cases: int
+    at_risk_cases: int
+    overdue_cases: int
+    human_review_cases: int
+
+
+class IncidentClusterOut(BaseModel):
+    root_incident_id: str
+    title: str
+    locality: str
+    linked_references: list[str]
+    first_seen_at: datetime
+    last_seen_at: datetime
+    status: str
+
+
+class EscalationAlertOut(BaseModel):
+    escalation_id: str
+    grievance_id: str
+    public_reference: str
+    department_name: str
+    risk_band: str
+    predicted_risk: float
+    remaining_hours: float
+    due_at: datetime | None
+    drivers: list[str]
+    recommended_action: str
+    created_at: datetime
+    acknowledged: bool
+
+
+class SupervisorDashboardOut(BaseModel):
+    workloads: list[DepartmentWorkloadOut]
+    escalations: list[EscalationAlertOut]
+    incidents: list[IncidentClusterOut]
+
+
+class SlaSweepSummaryOut(BaseModel):
+    scanned_count: int
+    warning_count: int
+    escalated_count: int
+    new_escalations_created: int
+    overdue_count: int
+    errors_count: int
+    completed_at: datetime

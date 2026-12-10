@@ -19,6 +19,10 @@ from app.db.models import (
     StatusHistory,
 )
 from app.services.audit_service import write_audit_event
+from app.services.notification_service import (
+    emit_department_assignment_notification,
+    send_mock_notification,
+)
 from app.services.policy_service import evaluate_category_policy, redact_sensitive_text
 
 ALLOWED_STATUS_TRANSITIONS: dict[str, set[str]] = {
@@ -145,18 +149,33 @@ def create_confirmed_grievance(
         )
 
     safe_location = redact_sensitive_text(grievance.identity_hiding, grievance.broad_location_locality)
-    db.add(
-        Notification(
-            grievance_id=grievance.grievance_id,
-            channel="SIMULATED_PORTAL_SINK",
-            payload_redacted=(
-                f"Simulated update: Reference {grievance.public_reference} received "
-                f"(status={initial_status}, locality={safe_location})."
-            ),
-            simulated_status="SIMULATED_DELIVERED",
-            created_at=now,
-        )
+    send_mock_notification(
+        db,
+        grievance=grievance,
+        event_type="GRIEVANCE_SUBMITTED",
+        recipient_role="CITIZEN",
+        channel="SIMULATED_PORTAL_SINK",
+        message=(
+            f"Reference {grievance.public_reference} submitted and logged "
+            f"(status={initial_status}, locality={safe_location})."
+        ),
     )
+    if policy.human_review_required:
+        send_mock_notification(
+            db,
+            grievance=grievance,
+            event_type="HUMAN_REVIEW_ROUTED",
+            recipient_role="HUMAN_REVIEWER",
+            channel="SIMULATED_REVIEWER_ALERT",
+            message=(
+                f"Protected/low-confidence case queued for authorized human review "
+                f"(rules={','.join(policy.reason_codes)})."
+            ),
+            record_audit=True,
+        )
+    elif policy.responsible_department_id:
+        dept_obj = db.get(Department, policy.responsible_department_id)
+        emit_department_assignment_notification(db, grievance=grievance, department=dept_obj)
 
     write_audit_event(
         db,
@@ -217,6 +236,7 @@ def assign_grievance_department(
     old_dept = grievance.department_id
     grievance.department_id = dept.department_id
     grievance.assignee_id = assignee_id or f"{dept.department_name} - Duty Officer (Demo)"
+    emit_department_assignment_notification(db, grievance=grievance, department=dept)
 
     write_audit_event(
         db,
@@ -322,15 +342,33 @@ def update_grievance_status(
     )
 
     safe_ref = grievance.public_reference
-    db.add(
-        Notification(
-            grievance_id=grievance.grievance_id,
-            channel="SIMULATED_PORTAL_SINK",
-            payload_redacted=f"Simulated update: Grievance {safe_ref} status changed to {new_status}.",
-            simulated_status="SIMULATED_DELIVERED",
-            created_at=now,
-        )
+    send_mock_notification(
+        db,
+        grievance=grievance,
+        event_type="STATUS_CHANGED",
+        recipient_role="CITIZEN",
+        channel="SIMULATED_PORTAL_SINK",
+        message=f"Grievance {safe_ref} status changed to {new_status}.",
     )
+    if new_status == "HUMAN_REVIEW":
+        send_mock_notification(
+            db,
+            grievance=grievance,
+            event_type="HUMAN_REVIEW_ROUTED",
+            recipient_role="HUMAN_REVIEWER",
+            channel="SIMULATED_REVIEWER_ALERT",
+            message=f"Grievance {safe_ref} transitioned to HUMAN_REVIEW for authorized inspection.",
+            record_audit=True,
+        )
+    elif new_status == "WAITING_FOR_CITIZEN":
+        send_mock_notification(
+            db,
+            grievance=grievance,
+            event_type="CLARIFICATION_REQUESTED",
+            recipient_role="CITIZEN",
+            channel="SIMULATED_PORTAL_SINK",
+            message=f"Additional citizen information requested on {safe_ref}.",
+        )
 
     write_audit_event(
         db,
@@ -478,6 +516,26 @@ def record_human_review_decision(
                 note=f"Human review decision ({decision}): {reason.strip()}",
                 created_at=now,
             )
+        )
+
+    if decision == "INFO_REQUESTED":
+        send_mock_notification(
+            db,
+            grievance=grievance,
+            event_type="CLARIFICATION_REQUESTED",
+            recipient_role="CITIZEN",
+            channel="SIMULATED_PORTAL_SINK",
+            message=f"Reviewer requested clarification on {grievance.public_reference}.",
+            record_audit=True,
+        )
+    else:
+        send_mock_notification(
+            db,
+            grievance=grievance,
+            event_type="STATUS_CHANGED",
+            recipient_role="CITIZEN",
+            channel="SIMULATED_PORTAL_SINK",
+            message=f"Authorized review decision ({decision}) recorded on {grievance.public_reference}.",
         )
 
     write_audit_event(

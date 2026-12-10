@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
-import { EyeOff, ShieldCheck } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { AlertCircle, EyeOff, ShieldCheck } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
+import { STAFF_AUTH_CHANGED_EVENT } from '../services/apiClient';
 import { grievanceService } from '../services/grievanceService';
 import type { HumanReviewTask } from '../types/grievance';
 import {
@@ -18,18 +19,41 @@ export function ReviewerQueuePage() {
   const { t } = useLanguage();
   const [tasks, setTasks] = useState<HumanReviewTask[]>([]);
   const [notesById, setNotesById] = useState<Record<string, string>>({});
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const loadReviews = useCallback(() => {
+    grievanceService
+      .listHumanReviews()
+      .then((loaded) => {
+        setErrorMessage(null);
+        setTasks(loaded);
+      })
+      .catch((err) => {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to load human review queue.');
+      });
+  }, []);
 
   useEffect(() => {
-    grievanceService.listHumanReviews().then(setTasks);
-  }, []);
+    loadReviews();
+    const onAuthChanged = () => loadReviews();
+    window.addEventListener(STAFF_AUTH_CHANGED_EVENT, onAuthChanged);
+    return () => {
+      window.removeEventListener(STAFF_AUTH_CHANGED_EVENT, onAuthChanged);
+    };
+  }, [loadReviews]);
 
   const handleDecision = async (
     reviewId: string,
     decision: 'APPROVED' | 'REASSIGNED' | 'INFO_REQUESTED'
   ) => {
+    setErrorMessage(null);
     const notes = notesById[reviewId] ?? '';
-    const updated = await grievanceService.submitReviewDecision(reviewId, decision, notes);
-    setTasks((prev) => prev.map((task) => (task.review_id === reviewId ? updated : task)));
+    try {
+      const updated = await grievanceService.submitReviewDecision(reviewId, decision, notes);
+      setTasks((prev) => prev.map((task) => (task.review_id === reviewId ? updated : task)));
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to submit review decision.');
+    }
   };
 
   return (
@@ -49,6 +73,16 @@ export function ReviewerQueuePage() {
           </p>
         </div>
       </section>
+
+      {errorMessage ? (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-rose-400/70 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-500/50 dark:bg-rose-950/60 dark:text-rose-200"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{errorMessage}</span>
+        </div>
+      ) : null}
 
       {tasks.length === 0 ? (
         <CelestialEmptyState title={t.common.noData} />

@@ -15,6 +15,8 @@ export type PolicyDecisionCode = 'AUTO_ELIGIBLE' | 'HUMAN_REVIEW' | 'BLOCKED';
 export type RiskBand = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 export type UrgencyLevel = 'low' | 'medium' | 'high';
 export type ActorType = 'AI_SYSTEM' | 'CITIZEN' | 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER';
+export type StaffRole = 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER';
+export type BackendAuthMode = 'development' | 'production' | 'unknown';
 
 /**
  * Mirrors the columns specified in the HackFusion Participant Dataset Usage Guide
@@ -60,15 +62,52 @@ export interface IntakeDraftFields {
   follow_up_questions: string[];
 }
 
+export interface IntakeClassificationSummary {
+  category_id: string | null;
+  category_name: string | null;
+  classification_confidence: number;
+  classification_uncertain: boolean;
+  alternative_categories: Array<{
+    category_id: string;
+    category_name: string;
+    subcategory: string;
+    confidence: number;
+  }>;
+  classification_reason: string;
+}
+
+export interface IntakePolicySummary {
+  decision: PolicyDecisionCode | null;
+  reason_codes: string[];
+  sensitive: boolean;
+  identity_hiding: boolean;
+  auto_close_blocked: boolean;
+  human_review_required: boolean;
+  ai_resolution_allowed: boolean;
+  explanation: string;
+}
+
 export interface IntakeDraftResponse {
   request_id: string;
+  status?: string;
   language: SupportedLanguage;
+  is_code_mixed?: boolean;
+  detected_languages?: SupportedLanguage[];
   original_text: string;
   normalised_text: string;
   transcript: string | null;
   draft: IntakeDraftFields;
   confidence: number;
-  requires_confirmation: true;
+  requires_confirmation: boolean;
+  clarification_required?: boolean;
+  clarification_complete?: boolean;
+  clarification_turn_count?: number;
+  clarification_questions?: string[];
+  policy?: IntakePolicySummary;
+  classification?: IntakeClassificationSummary;
+  workflow_trace?: WorkflowStepTrace[];
+  langsmith_trace_url?: string | null;
+  simulated_notification?: string | null;
   is_demo_preview?: boolean;
 }
 
@@ -89,6 +128,9 @@ export interface RagPrecedent {
   resolution_summary: string;
   outcome_status: string;
   advisory_only: true;
+  trust_level?: 'UNTRUSTED_HISTORICAL_REFERENCE';
+  policy_override_permitted?: boolean;
+  reference_notice?: string;
 }
 
 export interface DuplicateCandidate {
@@ -109,6 +151,8 @@ export interface SlaPrediction {
   due_at: string | null;
   remaining_hours: number | null;
   model_version: string;
+  model_source?: string;
+  prediction_timestamp?: string;
   drivers: string[];
   escalation_triggered: boolean;
   recommended_action: string;
@@ -128,7 +172,13 @@ export interface ExplainabilityBreakdown {
 export interface WorkflowStepTrace {
   node_name:
     | 'intake'
+    | 'language_understanding'
+    | 'information_extraction'
+    | 'clarification'
+    | 'category_classification'
+    | 'policy_validation'
     | 'policy_sensitivity'
+    | 'confirmation_gate'
     | 'rag'
     | 'duplicate_detection'
     | 'department_assignment'
@@ -165,6 +215,19 @@ export interface NotificationRecord {
   simulated_status: string;
   is_simulated: true;
   created_at: string;
+  event_type?: string;
+  recipient_role?: string;
+  public_reference?: string | null;
+}
+
+export interface SlaSweepSummary {
+  scanned_count: number;
+  warning_count: number;
+  escalated_count: number;
+  new_escalations_created: number;
+  overdue_count: number;
+  errors_count: number;
+  completed_at: string;
 }
 
 export interface StatusTimelineEntry {
@@ -227,6 +290,29 @@ export interface HumanReviewTask {
   decision_notes: string | null;
   created_at: string;
   is_demo_preview?: boolean;
+}
+
+export interface HistoricalGrievanceRecord {
+  grievance_id: string;
+  complaint_text: string;
+  category_id: string;
+  category: string;
+  subcategory: string;
+  department_id: string;
+  broad_location_taluka: string;
+  broad_location_locality: string;
+  submission_date: string;
+  resolution_date: string | null;
+  status: string;
+  resolution_text: string | null;
+  citizen_feedback: string;
+  priority: string;
+  sla_days: number;
+  sensitive: boolean;
+  identity_hiding: boolean;
+  resolution_actor: string;
+  ai_auto_closed: boolean;
+  data_origin: string;
 }
 
 export interface DepartmentWorkloadStat {

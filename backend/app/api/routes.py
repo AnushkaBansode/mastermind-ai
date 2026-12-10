@@ -1,13 +1,17 @@
 import json
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.core.security import (
     ActorContext,
+    authenticate_staff_user,
     create_access_token,
+    create_citizen_session_context,
+    get_current_actor,
     get_optional_actor,
     require_roles,
 )
@@ -15,32 +19,44 @@ from app.db.models import (
     AuditEvent,
     CategoryMaster,
     Department,
+    Escalation,
     Grievance,
     HistoricalGrievance,
     HumanReview,
     Incident,
     Notification,
+    SlaPrediction,
     StatusHistory,
 )
 from app.db.session import get_db
 from app.schemas.api_models import (
+    ActorIdentityOut,
     AssignGrievanceRequest,
     AuditEventOut,
     CategoryOut,
+    CitizenSessionRequest,
     CreateGrievanceRequest,
     DepartmentOut,
+    DepartmentWorkloadOut,
+    EscalationAlertOut,
     GrievanceDetailOut,
     HistoricalGrievanceOut,
     HumanReviewDecisionRequest,
     HumanReviewOut,
+    IncidentClusterOut,
     IncidentOut,
     LinkIncidentRequest,
     NotificationOut,
+    SlaSweepSummaryOut,
+    StaffLoginRequest,
     StatusHistoryOut,
+    SupervisorDashboardOut,
     TokenRequest,
     TokenResponse,
     UpdateStatusRequest,
 )
+from app.services.audit_service import write_audit_event
+from app.services.duplicate_service import build_duplicate_candidates_payload_for_grievance
 from app.services.grievance_service import (
     assign_grievance_department,
     create_confirmed_grievance,
@@ -49,7 +65,19 @@ from app.services.grievance_service import (
     record_human_review_decision,
     update_grievance_status,
 )
+from app.services.notification_service import (
+    list_authorized_notifications,
+    serialize_notification,
+)
 from app.services.policy_service import redact_sensitive_text
+from app.services.rag_service import (
+    build_precedents_payload_for_grievance,
+    retrieve_historical_precedents,
+)
+from app.services.sla_service import (
+    build_sla_prediction_payload_for_grievance,
+    run_periodic_sla_sweep,
+)
 
 router = APIRouter(prefix="/api")
 
@@ -62,6 +90,9 @@ def _serialize_grievance(
     """Serialize grievance while enforcing identity_hiding redaction rules."""
     privileged_mask_view = actor is not None and actor.actor_type in {"HUMAN_REVIEWER", "SUPERVISOR"}
     should_mask = grievance.identity_hiding and not privileged_mask_view
+
+    category = db.get(CategoryMaster, grievance.category_id) if grievance.category_id else None
+    department = db.get(Department, grievance.department_id) if grievance.department_id else None
 
     history_rows = db.scalars(
         select(StatusHistory)
@@ -85,7 +116,16 @@ def _serialize_grievance(
         ai_summary=grievance.ai_summary,
         language=grievance.language,
         category_id=grievance.category_id,
+        category_label=(
+            f"{category.category} — {category.subcategory}"
+            if category is not None
+            else "Unresolved (Pending Human Review)"
+        ),
+        subcategory_label=category.subcategory if category is not None else "",
         department_id=grievance.department_id,
+        department_name=(
+            department.department_name if department is not None else "Pending Human Review"
+        ),
         assignee_id=grievance.assignee_id,
         broad_location_taluka=redact_sensitive_text(should_mask, grievance.broad_location_taluka),
         broad_location_locality=redact_sensitive_text(should_mask, grievance.broad_location_locality),
@@ -102,26 +142,52 @@ def _serialize_grievance(
         due_at=grievance.due_at,
         resolved_at=grievance.resolved_at,
         status_history=[StatusHistoryOut.model_validate(r) for r in history_rows],
-        notifications=[NotificationOut.model_validate(n) for n in notif_rows],
+        notifications=[
+            serialize_notification(n, public_reference=grievance.public_reference)
+            for n in notif_rows
+        ],
+        precedents=build_precedents_payload_for_grievance(
+            db,
+            grievance_id=grievance.grievance_id,
+            actor_type=actor.actor_type if actor is not None else None,
+        ),
+        duplicate_candidates=build_duplicate_candidates_payload_for_grievance(
+            db,
+            grievance=grievance,
+            actor_type=actor.actor_type if actor is not None else None,
+        ),
+        sla_prediction=build_sla_prediction_payload_for_grievance(
+            db,
+            grievance=grievance,
+            model_path=settings.sla_model_path,
+        ),
     )
 
 
+def _resolve_runtime_settings(request: Request) -> Settings:
+    app_settings = getattr(request.app.state, "settings", None)
+    return app_settings if isinstance(app_settings, Settings) else settings
+
+
 @router.get("/health")
-def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
+def health_check(request: Request, db: Session = Depends(get_db)) -> dict[str, object]:
     """Verify API readiness and active database dialect connectivity."""
+    active_settings = _resolve_runtime_settings(request)
     db.execute(text("SELECT 1"))
     dialect = db.bind.dialect.name if db.bind is not None else "unknown"
     return {
         "status": "ok",
         "database_dialect": dialect,
-        "postgres_configured": settings.is_postgres_configured(),
+        "postgres_configured": active_settings.is_postgres_configured(),
+        "auth_mode": "production" if active_settings.is_production() else "development",
     }
 
 
 @router.post("/auth/token", response_model=TokenResponse)
-def issue_dev_token(payload: TokenRequest) -> TokenResponse:
+def issue_dev_token(payload: TokenRequest, request: Request) -> TokenResponse:
     """Issue signed RBAC tokens for local development/testing; disabled in production."""
-    if settings.app_env.lower() == "production":
+    active_settings = _resolve_runtime_settings(request)
+    if active_settings.is_production() or settings.is_production():
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Development token issuance is disabled in production.",
@@ -131,11 +197,74 @@ def issue_dev_token(payload: TokenRequest) -> TokenResponse:
         actor_id=payload.actor_id,
         department_id=payload.department_id,
         session_id=payload.session_id,
+        auth_secret=active_settings.resolved_auth_secret(),
     )
     return TokenResponse(
         access_token=token,
         actor_type=payload.actor_type,
         actor_id=payload.actor_id,
+        department_id=payload.department_id,
+        session_id=payload.session_id,
+    )
+
+
+@router.post("/auth/citizen-session", response_model=TokenResponse)
+def issue_citizen_session_token(
+    request: Request,
+    _payload: CitizenSessionRequest | None = None,
+) -> TokenResponse:
+    """Issue a server-signed anonymous CITIZEN session token safe for production use."""
+    active_settings = _resolve_runtime_settings(request)
+    citizen_ctx = create_citizen_session_context()
+    token = create_access_token(
+        actor_type=citizen_ctx.actor_type,
+        actor_id=citizen_ctx.actor_id,
+        session_id=citizen_ctx.session_id,
+        auth_secret=active_settings.resolved_auth_secret(),
+    )
+    return TokenResponse(
+        access_token=token,
+        actor_type=citizen_ctx.actor_type,
+        actor_id=citizen_ctx.actor_id,
+        session_id=citizen_ctx.session_id,
+    )
+
+
+@router.post("/auth/login", response_model=TokenResponse)
+def login_staff_user(payload: StaffLoginRequest, request: Request) -> TokenResponse:
+    """Authenticate OFFICER, SUPERVISOR, or HUMAN_REVIEWER using environment credentials."""
+    active_settings = _resolve_runtime_settings(request)
+    staff_ctx = authenticate_staff_user(
+        active_settings,
+        username=payload.username,
+        password=payload.password,
+        role=payload.role,
+        department_id=payload.department_id,
+    )
+    token = create_access_token(
+        actor_type=staff_ctx.actor_type,
+        actor_id=staff_ctx.actor_id,
+        department_id=staff_ctx.department_id,
+        auth_secret=active_settings.resolved_auth_secret(),
+    )
+    return TokenResponse(
+        access_token=token,
+        actor_type=staff_ctx.actor_type,
+        actor_id=staff_ctx.actor_id,
+        department_id=staff_ctx.department_id,
+    )
+
+
+@router.get("/auth/me", response_model=ActorIdentityOut)
+def get_authenticated_actor_identity(
+    actor: ActorContext = Depends(get_current_actor),
+) -> ActorIdentityOut:
+    """Return the verified non-secret identity of the bearer token caller."""
+    return ActorIdentityOut(
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        department_id=actor.department_id,
+        session_id=actor.session_id,
     )
 
 
@@ -437,3 +566,239 @@ def query_audit_logs(
     db: Session = Depends(get_db),
 ) -> list[AuditEventOut]:
     return _fetch_audit_events(db, entity_id=entity_id, actor_type=actor_type)
+
+
+@router.get("/dashboard/sla-risk", response_model=SupervisorDashboardOut)
+def get_supervisor_sla_dashboard(
+    _actor: ActorContext = Depends(require_roles("SUPERVISOR", "OFFICER", "HUMAN_REVIEWER")),
+    db: Session = Depends(get_db),
+) -> SupervisorDashboardOut:
+    """Compute department workloads, ML SLA risk escalations, and incident clusters from PostgreSQL."""
+    now = datetime.now(timezone.utc)
+    departments = db.scalars(select(Department).order_by(Department.department_id.asc())).all()
+    grievances = db.scalars(select(Grievance).order_by(Grievance.created_at.desc())).all()
+    incidents = db.scalars(select(Incident).order_by(Incident.last_seen_at.desc())).all()
+    persisted_preds = {
+        p.grievance_id: p
+        for p in db.scalars(select(SlaPrediction).order_by(SlaPrediction.created_at.asc())).all()
+    }
+    persisted_escs = {
+        e.grievance_id: e
+        for e in db.scalars(select(Escalation).order_by(Escalation.created_at.asc())).all()
+    }
+
+    ack_events = db.scalars(
+        select(AuditEvent).where(AuditEvent.action == "SUPERVISOR_ACK_ESCALATION")
+    ).all()
+    acknowledged_ids = {evt.entity_id for evt in ack_events}
+
+    dept_name_map = {d.department_id: d.department_name for d in departments}
+    workloads_map: dict[str, DepartmentWorkloadOut] = {
+        d.department_id: DepartmentWorkloadOut(
+            department_id=d.department_id,
+            department_name=d.department_name,
+            open_cases=0,
+            at_risk_cases=0,
+            overdue_cases=0,
+            human_review_cases=0,
+        )
+        for d in departments
+    }
+
+    escalations: list[EscalationAlertOut] = []
+    for g in grievances:
+        if g.status in ("RESOLVED", "CLOSED"):
+            continue
+        dept_id = g.department_id or "UNASSIGNED"
+        if dept_id not in workloads_map:
+            workloads_map[dept_id] = DepartmentWorkloadOut(
+                department_id=dept_id,
+                department_name="Pending Human Review",
+                open_cases=0,
+                at_risk_cases=0,
+                overdue_cases=0,
+                human_review_cases=0,
+            )
+        stat = workloads_map[dept_id]
+        stat.open_cases += 1
+        if g.status == "HUMAN_REVIEW":
+            stat.human_review_cases += 1
+
+        pred = persisted_preds.get(g.grievance_id)
+        esc = persisted_escs.get(g.grievance_id)
+        remaining_hours: float | None = None
+        due: datetime | None = None
+        if g.due_at is not None:
+            due = g.due_at.replace(tzinfo=timezone.utc) if g.due_at.tzinfo is None else g.due_at
+            remaining_hours = round((due - now).total_seconds() / 3600.0, 1)
+
+        if remaining_hours is not None and remaining_hours < 0:
+            stat.overdue_cases += 1
+            stat.at_risk_cases += 1
+        elif (
+            (remaining_hours is not None and remaining_hours <= 24.0)
+            or g.urgency == "high"
+            or (pred is not None and pred.risk_band in ("HIGH", "CRITICAL"))
+            or esc is not None
+        ):
+            stat.at_risk_cases += 1
+
+        should_alert = esc is not None or (remaining_hours is not None and remaining_hours <= 24.0)
+        if should_alert:
+            esc_id = esc.escalation_id if esc is not None else f"ESC-{g.public_reference}"
+            risk_band = (
+                esc.risk_band
+                if esc is not None
+                else (
+                    pred.risk_band
+                    if pred is not None
+                    else ("CRITICAL" if remaining_hours is not None and remaining_hours <= 6.0 else "HIGH")
+                )
+            )
+            predicted_risk = (
+                round(float(pred.predicted_risk), 4)
+                if pred is not None
+                else (0.9 if risk_band == "CRITICAL" else 0.72)
+            )
+            drivers: list[str] = []
+            if pred is not None:
+                try:
+                    loaded = json.loads(pred.drivers_json)
+                    if isinstance(loaded, list):
+                        drivers = [str(x) for x in loaded]
+                except json.JSONDecodeError:
+                    drivers = []
+            if not drivers:
+                if remaining_hours is not None:
+                    drivers.append(f"Remaining time: {remaining_hours:.1f} hrs")
+                drivers.extend([f"Urgency: {g.urgency}", f"Status: {g.status}"])
+
+            escalations.append(
+                EscalationAlertOut(
+                    escalation_id=esc_id,
+                    grievance_id=g.grievance_id,
+                    public_reference=g.public_reference,
+                    department_name=dept_name_map.get(dept_id, "Pending Human Review"),
+                    risk_band=risk_band,
+                    predicted_risk=predicted_risk,
+                    remaining_hours=remaining_hours if remaining_hours is not None else 0.0,
+                    due_at=due,
+                    drivers=drivers,
+                    recommended_action=(
+                        "Authorized Human Review & proactive escalation prior to SLA breach."
+                        if g.status == "HUMAN_REVIEW"
+                        else "Prioritize department review before SLA deadline."
+                    ),
+                    created_at=esc.created_at if esc is not None else g.created_at,
+                    acknowledged=(bool(esc.acknowledged) if esc is not None else False)
+                    or (esc_id in acknowledged_ids),
+                )
+            )
+
+    incident_clusters: list[IncidentClusterOut] = []
+    for inc in incidents:
+        linked_refs = [
+            g.public_reference for g in grievances if g.root_incident_id == inc.incident_id
+        ]
+        incident_clusters.append(
+            IncidentClusterOut(
+                root_incident_id=inc.incident_id,
+                title=inc.incident_title,
+                locality=inc.broad_location_locality,
+                linked_references=linked_refs,
+                first_seen_at=inc.first_seen_at,
+                last_seen_at=inc.last_seen_at,
+                status=inc.status,
+            )
+        )
+
+    return SupervisorDashboardOut(
+        workloads=list(workloads_map.values()),
+        escalations=escalations,
+        incidents=incident_clusters,
+    )
+
+
+@router.post("/dashboard/sla-risk/{escalation_id}/acknowledge")
+def acknowledge_supervisor_escalation(
+    escalation_id: str,
+    actor: ActorContext = Depends(require_roles("SUPERVISOR", "OFFICER")),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """Record supervisor acknowledgment of an active SLA escalation alert."""
+    esc = db.get(Escalation, escalation_id)
+    if esc is not None:
+        esc.acknowledged = True
+    write_audit_event(
+        db,
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        agent_name=None,
+        model_version=None,
+        action="SUPERVISOR_ACK_ESCALATION",
+        entity_type="escalation",
+        entity_id=escalation_id,
+        confidence=None,
+        reasoning_summary=f"Supervisor {actor.actor_id} acknowledged escalation {escalation_id}.",
+        policy_rule="SUPERVISOR_ESCALATION_ACK",
+        result="SUCCESS",
+    )
+    db.commit()
+    return {"escalation_id": escalation_id, "acknowledged": True}
+
+
+@router.get("/rag/precedents")
+def query_rag_precedents(
+    query: str = Query(min_length=3, max_length=600),
+    category_id: str | None = None,
+    top_k: int = Query(default=3, ge=1, le=10),
+    actor: ActorContext = Depends(require_roles("CITIZEN", "OFFICER", "SUPERVISOR", "HUMAN_REVIEWER")),
+    db: Session = Depends(get_db),
+) -> list[dict[str, object]]:
+    """Retrieve local TF-IDF ChromaDB advisory precedents with strict citizen privacy filtering."""
+    items = retrieve_historical_precedents(
+        query_text=query,
+        db=db,
+        category_id=category_id,
+        top_k=top_k,
+        redact_for_citizen=(actor.actor_type == "CITIZEN"),
+        persist_directory=settings.chroma_persist_directory,
+    )
+    return [item.model_dump() for item in items]
+
+
+@router.get("/notifications", response_model=list[NotificationOut])
+def list_notifications(
+    grievance_ref: str | None = None,
+    event_type: str | None = None,
+    recipient_role: str | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+    actor: ActorContext = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> list[NotificationOut]:
+    """Retrieve simulated portal/webhook notifications scoped by RBAC and citizen ownership."""
+    return list_authorized_notifications(
+        db,
+        actor=actor,
+        grievance_ref=grievance_ref,
+        event_type=event_type,
+        recipient_role=recipient_role,
+        limit=limit,
+    )
+
+
+@router.post("/dashboard/sla-risk/sweep", response_model=SlaSweepSummaryOut)
+def trigger_sla_sweep(
+    request: Request,
+    _actor: ActorContext = Depends(require_roles("SUPERVISOR", "AI_SYSTEM")),
+    db: Session = Depends(get_db),
+) -> SlaSweepSummaryOut:
+    """Trigger an authorized idempotent SLA sweep to detect approaching/overdue deadlines."""
+    active_settings = _resolve_runtime_settings(request)
+    summary = run_periodic_sla_sweep(
+        db,
+        model_path=active_settings.sla_model_path,
+        warning_hours=active_settings.sla_warning_hours,
+        escalation_hours=active_settings.sla_escalation_hours,
+    )
+    return SlaSweepSummaryOut(**summary)

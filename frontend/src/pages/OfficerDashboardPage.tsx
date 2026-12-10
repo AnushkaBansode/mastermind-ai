@@ -1,11 +1,13 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { ShieldAlert, UserCheck } from 'lucide-react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { AlertCircle, Database, ShieldAlert, UserCheck } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
+import { STAFF_AUTH_CHANGED_EVENT } from '../services/apiClient';
 import { grievanceService } from '../services/grievanceService';
 import type {
   DepartmentRecord,
   GrievanceCase,
   GrievanceStatus,
+  HistoricalGrievanceRecord,
 } from '../types/grievance';
 import {
   ConfidenceBadge,
@@ -42,26 +44,45 @@ export function OfficerDashboardPage() {
   const { t } = useLanguage();
   const [cases, setCases] = useState<GrievanceCase[]>([]);
   const [departments, setDepartments] = useState<DepartmentRecord[]>([]);
+  const [historicalCases, setHistoricalCases] = useState<HistoricalGrievanceRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [filter, setFilter] = useState<QueueFilter>('all');
 
   const [nextStatus, setNextStatus] = useState<GrievanceStatus>('IN_PROGRESS');
   const [nextDepartment, setNextDepartment] = useState<string>('');
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    Promise.all([grievanceService.listGrievances(), grievanceService.listDepartments()]).then(
-      ([loadedCases, loadedDepts]) => {
+  const loadOfficerQueue = useCallback(() => {
+    Promise.all([
+      grievanceService.listGrievances(),
+      grievanceService.listDepartments(),
+      grievanceService.listHistoricalGrievances(10),
+    ])
+      .then(([loadedCases, loadedDepts, loadedHistory]) => {
+        setErrorMessage(null);
         setCases(loadedCases);
         setDepartments(loadedDepts);
+        setHistoricalCases(loadedHistory);
         if (loadedCases[0]) {
           setSelectedId(loadedCases[0].grievance_id);
           setNextStatus(loadedCases[0].status);
           setNextDepartment(loadedCases[0].department_id ?? '');
         }
-      }
-    );
+      })
+      .catch((err) => {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to load officer queue.');
+      });
   }, []);
+
+  useEffect(() => {
+    loadOfficerQueue();
+    const onAuthChanged = () => loadOfficerQueue();
+    window.addEventListener(STAFF_AUTH_CHANGED_EVENT, onAuthChanged);
+    return () => {
+      window.removeEventListener(STAFF_AUTH_CHANGED_EVENT, onAuthChanged);
+    };
+  }, [loadOfficerQueue]);
 
   const filteredCases = cases.filter((c) => {
     if (filter === 'high_risk') {
@@ -86,15 +107,21 @@ export function OfficerDashboardPage() {
   const handleApplyAction = async (e: FormEvent) => {
     e.preventDefault();
     if (!selected) return;
-    const updated = await grievanceService.updateGrievanceStatus(
-      selected.grievance_id,
-      nextStatus,
-      nextDepartment || undefined
-    );
-    setCases((prev) =>
-      prev.map((c) => (c.grievance_id === updated.grievance_id ? updated : c))
-    );
-    setActionMessage(`Updated ${updated.public_reference} -> ${updated.status}`);
+    setErrorMessage(null);
+    setActionMessage(null);
+    try {
+      const updated = await grievanceService.updateGrievanceStatus(
+        selected.grievance_id,
+        nextStatus,
+        nextDepartment || undefined
+      );
+      setCases((prev) =>
+        prev.map((c) => (c.grievance_id === updated.grievance_id ? updated : c))
+      );
+      setActionMessage(`Updated ${updated.public_reference} -> ${updated.status}`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Action rejected by backend policy.');
+    }
   };
 
   return (
@@ -138,6 +165,16 @@ export function OfficerDashboardPage() {
           </div>
         </div>
       </section>
+
+      {errorMessage ? (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-rose-400/70 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-500/50 dark:bg-rose-950/60 dark:text-rose-200"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{errorMessage}</span>
+        </div>
+      ) : null}
 
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Queue List */}
@@ -293,6 +330,42 @@ export function OfficerDashboardPage() {
           )}
         </div>
       </div>
+
+      {historicalCases.length > 0 ? (
+        <section className="midnights-card rounded-2xl p-6">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4 text-[#818CF8] dark:text-[#A78BFA]" aria-hidden="true" />
+              <h2 className="text-sm font-bold text-[#0B1026] dark:text-[#F5F3FF]">
+                Historical Grievance Dataset Reference (PostgreSQL)
+              </h2>
+            </div>
+            <span className="rounded-full border border-[#A78BFA]/40 bg-[#A78BFA]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[#4C1D95] dark:text-[#A78BFA]">
+              Showing {historicalCases.length} records from /api/grievances/history · {departments.length} Departments
+            </span>
+          </div>
+          <div className="grid gap-2.5 sm:grid-cols-2">
+            {historicalCases.map((hist) => (
+              <div key={hist.grievance_id} className="midnights-subcard rounded-xl p-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-[#0B1026] dark:text-[#A78BFA]">
+                    {hist.grievance_id}
+                  </span>
+                  <span className="rounded border border-[#818CF8]/30 bg-[#F5F3FF] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#171B3D] dark:border-[#A78BFA]/25 dark:bg-[#0B1026] dark:text-[#D8DCEB]">
+                    {hist.department_id} · {hist.priority}
+                  </span>
+                </div>
+                <p className="mt-1.5 line-clamp-2 text-[#171B3D]/85 dark:text-[#D8DCEB]">
+                  {hist.complaint_text}
+                </p>
+                <p className="mt-1 text-[11px] text-[#171B3D]/65 dark:text-[#D8DCEB]/70">
+                  {hist.category} ({hist.subcategory}) · {hist.broad_location_taluka}
+                </p>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
     </div>
   );
 }

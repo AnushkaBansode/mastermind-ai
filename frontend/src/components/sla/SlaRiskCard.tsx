@@ -50,10 +50,22 @@ export function SlaRiskCard({ prediction }: { prediction: SlaPrediction }) {
           </p>
         </div>
         <div className="midnights-subcard col-span-2 rounded-xl p-3 sm:col-span-1">
-          <span className="text-[#171B3D]/65 dark:text-[#D8DCEB]/75">Model</span>
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[#171B3D]/65 dark:text-[#D8DCEB]/75">Model</span>
+            {prediction.model_source ? (
+              <span className="rounded border border-[#818CF8]/35 bg-[#F5F3FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#4C1D95] dark:border-[#A78BFA]/30 dark:bg-[#171B3D] dark:text-[#A78BFA]">
+                {prediction.model_source === 'trained_ml_model' ? 'Trained ML' : 'Fallback'}
+              </span>
+            ) : null}
+          </div>
           <p className="mt-0.5 truncate font-mono text-[11px] font-semibold text-[#171B3D] dark:text-[#D8DCEB]">
             {prediction.model_version}
           </p>
+          {prediction.due_at ? (
+            <p className="mt-1 truncate text-[10px] text-[#171B3D]/65 dark:text-[#D8DCEB]/70">
+              SLA Due: {new Date(prediction.due_at).toLocaleString()}
+            </p>
+          ) : null}
         </div>
       </div>
 

@@ -56,21 +56,44 @@ class IntakeState(TypedDict, total=False):
 
     # Structured Extracted Draft
     category_id: str | None
+    category_name: str | None
     category_label: str
     subcategory_label: str
     description: str
+    grievance_description: str | None
+    issue_type: str | None
+    location: str | None
+    affected_area: str | None
+    incident_date: str | None
+    incident_time: str | None
+    department_hint: str | None
     broad_location_taluka: str
     broad_location_locality: str
     urgency: UrgencyLevel
+    people_affected: str | None
+    available_evidence: list[str]
     contact_preference: str
     ai_summary: str
+    extraction_confidence: float
+    extraction_fallback_used: bool
 
     # Clarification & Classification Evidence
     missing_fields: list[str]
+    missing_information: list[str]
     follow_up_questions: list[str]
+    clarification_required: bool
+    clarification_questions: list[str]
+    clarification_history: list[dict[str, Any]]
+    clarification_complete: bool
+    clarification_turn_count: int
     clarification_round: int
     max_clarification_rounds: int
     confidence: float
+    classification_confidence: float
+    alternative_categories: list[dict[str, Any]]
+    classification_reason: str
+    classification_fallback_used: bool
+    classification_uncertain: bool
     category_reason: str
     supporting_evidence: list[str]
 
@@ -78,7 +101,12 @@ class IntakeState(TypedDict, total=False):
     citizen_confirmed: bool
     confirmed_draft_overrides: dict[str, Any] | None
     policy_decision: PolicyDecisionType | None
+    policy_reason: str
     policy_reason_codes: list[str]
+    human_review_required: bool
+    human_review_reason: str | None
+    ai_resolution_allowed: bool
+    policy_validation_complete: bool
     sensitive: bool
     identity_hiding: bool
     auto_close_blocked: bool
@@ -89,6 +117,13 @@ class IntakeState(TypedDict, total=False):
     grievance_id: str | None
     public_reference: str | None
     status: str | None
+    precedents: list[dict[str, Any]]
+    rag_complete: bool
+    duplicate_candidates: list[dict[str, Any]]
+    root_incident_id: str | None
+    duplicate_check_complete: bool
+    sla_prediction: dict[str, Any]
+    sla_prediction_complete: bool
     workflow_trace: Annotated[list[dict[str, Any]], add]
     external_tracing_enabled: bool
     langsmith_run_id: str | None
@@ -149,13 +184,28 @@ def sanitize_state_for_trace(state: IntakeState) -> dict[str, Any]:
         "language_confidence": state.get("language_confidence"),
         "language_fallback_used": bool(state.get("language_fallback_used", False)),
         "category_id": state.get("category_id"),
+        "category_name": state.get("category_name"),
+        "issue_type": state.get("issue_type"),
+        "department_hint": state.get("department_hint"),
         "urgency": state.get("urgency"),
         "confidence": state.get("confidence"),
+        "classification_confidence": state.get("classification_confidence"),
+        "classification_fallback_used": bool(state.get("classification_fallback_used", False)),
+        "classification_uncertain": bool(state.get("classification_uncertain", False)),
+        "extraction_confidence": state.get("extraction_confidence"),
+        "extraction_fallback_used": bool(state.get("extraction_fallback_used", False)),
         "broad_location_taluka": state.get("broad_location_taluka"),
         "missing_fields": list(state.get("missing_fields") or []),
+        "missing_information": list(state.get("missing_information") or []),
+        "clarification_required": bool(state.get("clarification_required", False)),
+        "clarification_complete": bool(state.get("clarification_complete", False)),
+        "clarification_turn_count": int(state.get("clarification_turn_count", state.get("clarification_round", 0))),
         "clarification_round": state.get("clarification_round", 0),
         "policy_decision": state.get("policy_decision"),
         "policy_reason_codes": list(state.get("policy_reason_codes") or []),
+        "human_review_required": bool(state.get("human_review_required", False)),
+        "ai_resolution_allowed": bool(state.get("ai_resolution_allowed", False)),
+        "policy_validation_complete": bool(state.get("policy_validation_complete", False)),
         "redacted_preview": mask_pii_text(
             state.get("redacted_preview") or state.get("normalised_text") or state.get("original_text") or ""
         )[:240],
@@ -192,25 +242,53 @@ def build_initial_intake_state(
         language_confidence=0.0,
         language_fallback_used=False,
         category_id=None,
+        category_name=None,
         category_label="",
         subcategory_label="",
         description="",
+        grievance_description=None,
+        issue_type=None,
+        location=None,
+        affected_area=None,
+        incident_date=None,
+        incident_time=None,
+        department_hint=None,
         broad_location_taluka="",
         broad_location_locality="",
         urgency="medium",
+        people_affected=None,
+        available_evidence=[],
         contact_preference="portal",
         ai_summary="",
+        extraction_confidence=0.0,
+        extraction_fallback_used=False,
         missing_fields=[],
+        missing_information=[],
         follow_up_questions=[],
+        clarification_required=False,
+        clarification_questions=[],
+        clarification_history=[],
+        clarification_complete=False,
+        clarification_turn_count=0,
         clarification_round=0,
         max_clarification_rounds=max_clarification_rounds,
         confidence=0.0,
+        classification_confidence=0.0,
+        alternative_categories=[],
+        classification_reason="",
+        classification_fallback_used=False,
+        classification_uncertain=False,
         category_reason="",
         supporting_evidence=[],
         citizen_confirmed=False,
         confirmed_draft_overrides=None,
         policy_decision=None,
+        policy_reason="",
         policy_reason_codes=[],
+        human_review_required=False,
+        human_review_reason=None,
+        ai_resolution_allowed=False,
+        policy_validation_complete=False,
         sensitive=False,
         identity_hiding=False,
         auto_close_blocked=False,

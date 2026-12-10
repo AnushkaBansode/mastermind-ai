@@ -1,0 +1,948 @@
+from datetime import datetime, timezone
+import json
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
+from langgraph.types import Command
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.agents.intake_state import (
+    SupportedLanguage,
+    build_initial_intake_state,
+    mask_pii_text,
+)
+from app.agents.language_agent import detect_protected_complaint_flags
+from app.core.config import Settings, settings
+from app.core.security import ActorContext, require_roles
+from app.db.checkpointer import CheckpointManager
+from app.db.models import (
+    AuditEvent,
+    CategoryMaster,
+    Department,
+    Grievance,
+    IntakeSession,
+    Notification,
+    StatusHistory,
+)
+from app.db.session import get_db
+from app.schemas.intake_models import (
+    IntakeClarifyRequest,
+    IntakeClassificationSummaryOut,
+    IntakeConfirmRequest,
+    IntakeConfirmResponse,
+    IntakeDraftFieldsOut,
+    IntakeDraftResponse,
+    IntakePolicySummaryOut,
+    IntakeTextRequest,
+    WorkflowStepTraceOut,
+)
+from app.services.audit_service import write_audit_event
+from app.services.intake_session_service import (
+    create_intake_session,
+    read_authorized_checkpoint_state,
+    verify_intake_session_ownership,
+)
+from app.services.duplicate_service import build_duplicate_candidates_payload_for_grievance
+from app.services.langsmith_service import LangSmithTraceManager
+from app.services.llm_client import (
+    GeminiInvocationError,
+    GeminiMalformedResponseError,
+    GeminiStructuredClient,
+    GeminiUnavailableError,
+)
+from app.services.notification_service import (
+    has_recent_notification,
+    send_mock_notification,
+    serialize_notification,
+)
+from app.services.policy_service import redact_sensitive_text
+from app.services.rag_service import build_precedents_payload_for_grievance
+from app.services.sla_service import build_sla_prediction_payload_for_grievance
+from app.workflows.intake_graph import build_intake_graph
+
+ALLOWED_AUDIO_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "audio/webm",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/ogg",
+        "audio/mp4",
+        "audio/m4a",
+        "audio/aac",
+        "audio/flac",
+    }
+)
+
+router = APIRouter(prefix="/api/intake", tags=["intake"])
+
+
+def get_checkpoint_manager(request: Request) -> CheckpointManager:
+    """Resolve the shared CheckpointManager from FastAPI app state (lazy-initialized)."""
+    manager = getattr(request.app.state, "checkpoint_manager", None)
+    if manager is None:
+        manager = CheckpointManager(
+            app_settings=settings,
+            allow_in_memory_fallback=not settings.is_production(),
+        )
+        request.app.state.checkpoint_manager = manager
+    return manager
+
+
+def get_intake_graph(
+    manager: CheckpointManager = Depends(get_checkpoint_manager),
+):
+    """Build the compiled LangGraph intake workflow using the active checkpointer."""
+    return build_intake_graph(manager.get_checkpointer())
+
+
+def get_intake_llm_client() -> GeminiStructuredClient | None:
+    """Dependency hook allowing tests to override GeminiStructuredClient cleanly."""
+    return None
+
+
+def get_intake_settings() -> Settings:
+    """Dependency hook allowing tests to override runtime Settings cleanly."""
+    return settings
+
+
+def get_langsmith_trace_manager(
+    request: Request,
+    app_settings: Settings = Depends(get_intake_settings),
+) -> LangSmithTraceManager:
+    """Resolve LangSmithTraceManager cleanly (respecting test Settings overrides)."""
+    existing = getattr(request.app.state, "langsmith_manager", None)
+    if existing is not None and app_settings is settings:
+        return existing
+    return LangSmithTraceManager(app_settings=app_settings)
+
+
+def _sanitize_workflow_trace(
+    raw_trace: list[dict[str, Any]] | None,
+    *,
+    sensitive: bool,
+    identity_hiding: bool,
+) -> list[WorkflowStepTraceOut]:
+    items: list[WorkflowStepTraceOut] = []
+    for entry in raw_trace or []:
+        summary = str(entry.get("summary") or "")
+        if sensitive or identity_hiding:
+            summary = mask_pii_text(summary, sensitive=False, identity_hiding=False)
+        items.append(
+            WorkflowStepTraceOut(
+                node_name=str(entry.get("node_name") or "intake"),
+                status=entry.get("status") or "completed",
+                summary=summary,
+                confidence=entry.get("confidence"),
+                duration_ms=entry.get("duration_ms"),
+                timestamp=str(entry.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+            )
+        )
+    return items
+
+
+def _serialize_draft_response(
+    *,
+    session_row: IntakeSession,
+    state: dict[str, Any],
+    trace_url: str | None = None,
+) -> IntakeDraftResponse:
+    sensitive = bool(state.get("sensitive", session_row.sensitive))
+    identity_hiding = bool(state.get("identity_hiding", session_row.identity_hiding))
+    raw_lang = state.get("detected_language") or state.get("language_hint") or session_row.language_hint
+    lang: SupportedLanguage = raw_lang if raw_lang in ("en", "mr", "hi") else "en"
+
+    raw_taluka = str(state.get("broad_location_taluka") or "")
+    raw_locality = str(
+        state.get("broad_location_locality")
+        or state.get("location")
+        or state.get("affected_area")
+        or ""
+    )
+    safe_taluka = redact_sensitive_text(identity_hiding, raw_taluka) if raw_taluka else (
+        "Protected (Identity Masked)" if identity_hiding else ""
+    )
+    safe_locality = redact_sensitive_text(identity_hiding, raw_locality) if raw_locality else (
+        "Protected (Identity Masked)" if identity_hiding else ""
+    )
+
+    questions = [str(q) for q in (state.get("clarification_questions") or state.get("follow_up_questions") or [])]
+    missing = [str(m) for m in (state.get("missing_information") or state.get("missing_fields") or [])]
+    description = str(state.get("grievance_description") or state.get("description") or "")
+    normalised_text = str(state.get("normalised_text") or "")
+    if sensitive or identity_hiding:
+        normalised_text = mask_pii_text(normalised_text, sensitive=False, identity_hiding=False)
+        description = mask_pii_text(description, sensitive=False, identity_hiding=False)
+
+    conf = float(
+        state.get("classification_confidence")
+        or state.get("confidence")
+        or state.get("extraction_confidence")
+        or state.get("language_confidence")
+        or 0.0
+    )
+
+    draft = IntakeDraftFieldsOut(
+        category_id=state.get("category_id"),
+        category_label=str(state.get("category_label") or ""),
+        description=description,
+        broad_location_taluka=safe_taluka,
+        broad_location_locality=safe_locality,
+        urgency=state.get("urgency") if state.get("urgency") in ("low", "medium", "high") else "medium",
+        contact_preference="Identity Protected" if identity_hiding else str(state.get("contact_preference") or "portal"),
+        missing_fields=missing,
+        follow_up_questions=questions,
+    )
+
+    policy_summary = IntakePolicySummaryOut(
+        decision=state.get("policy_decision"),
+        reason_codes=[str(c) for c in (state.get("policy_reason_codes") or [])],
+        sensitive=sensitive,
+        identity_hiding=identity_hiding,
+        auto_close_blocked=bool(state.get("auto_close_blocked", sensitive or identity_hiding)),
+        human_review_required=bool(state.get("human_review_required", False)),
+        ai_resolution_allowed=bool(state.get("ai_resolution_allowed", False)),
+        explanation=str(state.get("policy_reason") or "Policy evaluation completed."),
+    )
+
+    classification_summary = IntakeClassificationSummaryOut(
+        category_id=state.get("category_id"),
+        category_name=state.get("category_name"),
+        classification_confidence=float(state.get("classification_confidence") or 0.0),
+        classification_uncertain=bool(state.get("classification_uncertain", False)),
+        alternative_categories=list(state.get("alternative_categories") or []),
+        classification_reason=mask_pii_text(
+            str(state.get("classification_reason") or state.get("category_reason") or "")
+        ),
+    )
+
+    return IntakeDraftResponse(
+        request_id=session_row.request_id,
+        status=str(state.get("status") or session_row.status),
+        language=lang,
+        is_code_mixed=bool(state.get("is_code_mixed", False)),
+        detected_languages=list(state.get("detected_languages") or [lang]),
+        original_text=str(state.get("original_text") or ""),
+        normalised_text=normalised_text,
+        transcript=state.get("transcript"),
+        draft=draft,
+        confidence=round(conf, 4),
+        requires_confirmation=(session_row.status != "SUBMITTED"),
+        clarification_required=bool(state.get("clarification_required", False)),
+        clarification_complete=bool(state.get("clarification_complete", False)),
+        clarification_turn_count=int(state.get("clarification_turn_count", session_row.clarification_round)),
+        clarification_questions=questions,
+        policy=policy_summary,
+        classification=classification_summary,
+        workflow_trace=_sanitize_workflow_trace(
+            state.get("workflow_trace"),
+            sensitive=sensitive,
+            identity_hiding=identity_hiding,
+        ),
+        langsmith_trace_url=None if (sensitive or identity_hiding) else trace_url,
+        simulated_notification=(
+            "[SIMULATED | CLARIFICATION_REQUESTED | TO:CITIZEN] Additional details requested before submission."
+            if bool(state.get("clarification_required", False))
+            else None
+        ),
+    )
+
+
+def _sync_session_from_state(
+    db: Session,
+    session_row: IntakeSession,
+    state: dict[str, Any],
+    *,
+    trace_enabled: bool | None = None,
+) -> None:
+    session_row.status = str(state.get("status") or session_row.status)
+    session_row.clarification_round = int(
+        state.get("clarification_turn_count", state.get("clarification_round", session_row.clarification_round))
+    )
+    session_row.sensitive = bool(state.get("sensitive", session_row.sensitive))
+    session_row.identity_hiding = bool(state.get("identity_hiding", session_row.identity_hiding))
+    if session_row.sensitive or session_row.identity_hiding:
+        session_row.external_tracing_enabled = False
+    elif trace_enabled is not None:
+        session_row.external_tracing_enabled = trace_enabled
+    session_row.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(session_row)
+
+
+def _serialize_confirm_response(
+    db: Session,
+    *,
+    grievance: Grievance,
+    session_row: IntakeSession,
+    state: dict[str, Any],
+    trace_url: str | None = None,
+) -> IntakeConfirmResponse:
+    category = db.get(CategoryMaster, grievance.category_id) if grievance.category_id else None
+    department = db.get(Department, grievance.department_id) if grievance.department_id else None
+
+    history_rows = db.scalars(
+        select(StatusHistory)
+        .where(StatusHistory.grievance_id == grievance.grievance_id)
+        .order_by(StatusHistory.created_at.asc())
+    ).all()
+    notif_rows = db.scalars(
+        select(Notification)
+        .where(Notification.grievance_id == grievance.grievance_id)
+        .order_by(Notification.created_at.asc())
+    ).all()
+    audit_rows = db.scalars(
+        select(AuditEvent)
+        .where(AuditEvent.entity_id.in_([grievance.grievance_id, session_row.request_id]))
+        .order_by(AuditEvent.timestamp.asc())
+    ).all()
+
+    should_mask = grievance.identity_hiding
+    safe_taluka = redact_sensitive_text(should_mask, grievance.broad_location_taluka)
+    safe_locality = redact_sensitive_text(should_mask, grievance.broad_location_locality)
+    reason_codes = json.loads(grievance.policy_reason_codes_json)
+
+    cat_label = (
+        f"{category.category} — {category.subcategory}"
+        if category is not None
+        else "Unresolved (Pending Human Review)"
+    )
+    dept_name = department.department_name if department is not None else "Pending Human Review"
+
+    remaining_hours: float | None = None
+    if grievance.due_at is not None:
+        due = (
+            grievance.due_at.replace(tzinfo=timezone.utc)
+            if grievance.due_at.tzinfo is None
+            else grievance.due_at
+        )
+        remaining_hours = round(max((due - datetime.now(timezone.utc)).total_seconds() / 3600.0, 0.0), 1)
+
+    lang_val: SupportedLanguage = grievance.language if grievance.language in ("en", "mr", "hi") else "en"
+    urg_val: Any = grievance.urgency if grievance.urgency in ("low", "medium", "high") else "medium"
+
+    return IntakeConfirmResponse(
+        grievance_id=grievance.grievance_id,
+        public_reference=grievance.public_reference,
+        request_id=session_row.request_id,
+        language=lang_val,
+        original_text=grievance.original_text,
+        normalised_text=grievance.normalised_text,
+        description=str(state.get("grievance_description") or grievance.normalised_text),
+        category_id=grievance.category_id,
+        category_label=cat_label,
+        subcategory_label=category.subcategory if category is not None else "",
+        department_id=grievance.department_id,
+        department_name=dept_name,
+        assignee_id=grievance.assignee_id,
+        broad_location_taluka=safe_taluka,
+        broad_location_locality=safe_locality,
+        urgency=urg_val,
+        status=grievance.status,
+        created_at=grievance.created_at,
+        due_at=grievance.due_at,
+        sensitive=grievance.sensitive,
+        identity_hiding=grievance.identity_hiding,
+        complainant_display=(
+            "Identity Masked (Policy Protected)" if grievance.identity_hiding else grievance.citizen_session_id
+        ),
+        root_incident_id=grievance.root_incident_id,
+        ai_summary=grievance.ai_summary or "",
+        confidence=grievance.confidence,
+        policy={
+            "decision": grievance.policy_decision,
+            "reason_codes": reason_codes,
+            "sensitive": grievance.sensitive,
+            "identity_hiding": grievance.identity_hiding,
+            "auto_close_blocked": grievance.sensitive or grievance.identity_hiding,
+            "human_review_required": grievance.status == "HUMAN_REVIEW",
+            "explanation": str(state.get("policy_reason") or f"Policy evaluated ({', '.join(reason_codes)})."),
+        },
+        explainability={
+            "category_reason": str(
+                state.get("classification_reason")
+                or (f"Validated against official Category Master ({grievance.category_id})." if grievance.category_id else "Category left unresolved for human review.")
+            ),
+            "department_reason": (
+                f"Mapped deterministically via Category Master to {dept_name}."
+                if department is not None
+                else "Department assignment deferred to human reviewer."
+            ),
+            "sensitivity_reason": (
+                "Sensitive / identity-hiding safeguards active; AI auto-close blocked."
+                if (grievance.sensitive or grievance.identity_hiding)
+                else "No sensitivity flags triggered."
+            ),
+            "duplicate_reason": (
+                f"Grouped under recurring incident {grievance.root_incident_id} via multi-signal similarity; individual tracking ID preserved."
+                if grievance.root_incident_id
+                else "No duplicate cluster linked via semantic, geographical, and temporal checks."
+            ),
+            "priority_sla_reason": (
+                f"Urgency={grievance.urgency}; Category Master SLA={category.sla_days} days."
+                if category is not None
+                else f"Urgency={grievance.urgency}; SLA pending human category resolution."
+            ),
+            "confidence": grievance.confidence,
+            "supporting_evidence": list(state.get("supporting_evidence") or ["Explicit citizen confirmation recorded"]),
+        },
+        precedents=build_precedents_payload_for_grievance(
+            db,
+            grievance_id=grievance.grievance_id,
+            actor_type="CITIZEN",
+        ),
+        duplicate_candidates=(
+            build_duplicate_candidates_payload_for_grievance(
+                db,
+                grievance=grievance,
+                actor_type="CITIZEN",
+            )
+            or list(state.get("duplicate_candidates") or [])
+        ),
+        sla_prediction=(
+            build_sla_prediction_payload_for_grievance(
+                db,
+                grievance=grievance,
+            )
+            or dict(state.get("sla_prediction") or {})
+        ),
+        workflow_trace=_sanitize_workflow_trace(
+            state.get("workflow_trace"),
+            sensitive=grievance.sensitive,
+            identity_hiding=grievance.identity_hiding,
+        ),
+        langsmith_trace_url=None if (grievance.sensitive or grievance.identity_hiding) else trace_url,
+        status_history=[
+            {
+                "status": r.to_status,
+                "timestamp": r.created_at.isoformat(),
+                "actor_type": r.actor_type,
+                "note": r.note,
+            }
+            for r in history_rows
+        ],
+        notifications=[
+            serialize_notification(n, public_reference=grievance.public_reference).model_dump(mode="json")
+            for n in notif_rows
+        ],
+        audit_events=[
+            {
+                "event_id": a.event_id,
+                "actor_type": a.actor_type,
+                "actor_id": "Identity Masked" if (grievance.identity_hiding and a.actor_type == "CITIZEN") else a.actor_id,
+                "agent_name": a.agent_name,
+                "model_version": a.model_version,
+                "action": a.action,
+                "entity_type": a.entity_type,
+                "entity_id": a.entity_id,
+                "confidence": a.confidence,
+                "reasoning_summary": a.reasoning_summary,
+                "policy_rule": a.policy_rule,
+                "timestamp": a.timestamp.isoformat(),
+                "result": a.result,
+            }
+            for a in audit_rows
+        ],
+    )
+
+
+def _run_intake_workflow(
+    *,
+    raw_text: str,
+    language_hint: SupportedLanguage,
+    intake_mode: str,
+    transcript: str | None,
+    actor: ActorContext,
+    db: Session,
+    graph: Any,
+    llm_client: GeminiStructuredClient | None,
+    app_settings: Settings,
+    trace_manager: LangSmithTraceManager | None = None,
+) -> IntakeDraftResponse:
+    cleaned_text = raw_text.strip()
+    if len(cleaned_text) < 3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Complaint text must contain at least 3 non-whitespace characters.",
+        )
+
+    session_mode: Any = "voice" if intake_mode == "voice" else "text"
+    session_row = create_intake_session(
+        db,
+        actor=actor,
+        intake_mode=session_mode,
+        language_hint=language_hint,
+        external_tracing_enabled=False,
+    )
+
+    initial_state = build_initial_intake_state(
+        request_id=session_row.request_id,
+        citizen_session_id=session_row.citizen_session_id,
+        owner_actor_id=session_row.owner_actor_id,
+        intake_mode=session_mode,
+        language_hint=language_hint,
+        original_text=cleaned_text,
+        transcript=transcript,
+        external_tracing_enabled=False,
+    )
+
+    active_tracer = trace_manager or LangSmithTraceManager(app_settings=app_settings)
+    with active_tracer.trace_workflow(
+        request_id=session_row.request_id,
+        workflow_name="intake_voice_workflow" if session_mode == "voice" else "intake_start_workflow",
+        agent_name="intake_orchestrator",
+        language=language_hint,
+        text_for_screening=cleaned_text,
+        initial_state_snapshot=initial_state,
+    ) as trace_handle:
+        graph.invoke(
+            initial_state,
+            {
+                "configurable": {
+                    "thread_id": session_row.request_id,
+                    "db": db,
+                    "actor": actor,
+                    "llm_client": llm_client,
+                    "app_settings": app_settings,
+                    "commit_audit": False,
+                }
+            },
+        )
+
+        snapshot = graph.get_state({"configurable": {"thread_id": session_row.request_id}})
+        state_values = dict(snapshot.values) if isinstance(snapshot.values, dict) else {}
+        trace_url = active_tracer.finalize_handle_from_state(
+            trace_handle,
+            state=state_values,
+            agent_name="intake_orchestrator",
+        )
+
+    write_audit_event(
+        db,
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        agent_name="intake_orchestrator",
+        model_version="langgraph-intake-v1",
+        action="INTAKE_VOICE_WORKFLOW_STARTED" if session_mode == "voice" else "INTAKE_WORKFLOW_STARTED",
+        entity_type="intake_session",
+        entity_id=session_row.request_id,
+        confidence=float(state_values.get("classification_confidence") or 0.0),
+        reasoning_summary=(
+            f"Started orchestrated {session_mode} intake workflow and paused at citizen confirmation gate."
+        ),
+        policy_rule=",".join(state_values.get("policy_reason_codes") or ["INTAKE_STARTED"]),
+        input_ref=session_row.request_id,
+        output_ref=str(state_values.get("status") or "INITIALIZED"),
+        result="PENDING_REVIEW",
+    )
+    _sync_session_from_state(
+        db,
+        session_row,
+        state_values,
+        trace_enabled=bool(trace_url is not None),
+    )
+    return _serialize_draft_response(
+        session_row=session_row,
+        state=state_values,
+        trace_url=trace_url,
+    )
+
+
+@router.post("/text", response_model=IntakeDraftResponse)
+def start_text_intake(
+    payload: IntakeTextRequest,
+    actor: ActorContext = Depends(require_roles("CITIZEN")),
+    db: Session = Depends(get_db),
+    graph: Any = Depends(get_intake_graph),
+    llm_client: GeminiStructuredClient | None = Depends(get_intake_llm_client),
+    app_settings: Settings = Depends(get_intake_settings),
+    trace_manager: LangSmithTraceManager = Depends(get_langsmith_trace_manager),
+) -> IntakeDraftResponse:
+    """Create a secure citizen intake session and run the 5-agent workflow up to confirmation pause."""
+    return _run_intake_workflow(
+        raw_text=payload.text,
+        language_hint=payload.language_hint,
+        intake_mode="text",
+        transcript=None,
+        actor=actor,
+        db=db,
+        graph=graph,
+        llm_client=llm_client,
+        app_settings=app_settings,
+        trace_manager=trace_manager,
+    )
+
+
+@router.post("/voice", response_model=IntakeDraftResponse)
+async def start_voice_intake(
+    audio_file: UploadFile | None = File(default=None),
+    language_hint: SupportedLanguage = Form(default="en"),
+    transcript_override: str = Form(default=""),
+    sensitive_hint: bool = Form(default=False),
+    allow_external_transcription: bool = Form(default=True),
+    actor: ActorContext = Depends(require_roles("CITIZEN")),
+    db: Session = Depends(get_db),
+    graph: Any = Depends(get_intake_graph),
+    llm_client: GeminiStructuredClient | None = Depends(get_intake_llm_client),
+    app_settings: Settings = Depends(get_intake_settings),
+    trace_manager: LangSmithTraceManager = Depends(get_langsmith_trace_manager),
+) -> IntakeDraftResponse:
+    """Validate audio upload, transcribe speech-to-text safely, and start citizen intake workflow."""
+    cleaned_override = transcript_override.strip()
+    raw_bytes = b""
+    base_mime = ""
+
+    if audio_file is not None:
+        raw_mime = audio_file.content_type or ""
+        base_mime = raw_mime.split(";")[0].strip().lower()
+        if base_mime not in ALLOWED_AUDIO_MIME_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail=f"Unsupported audio media type: {base_mime or 'unknown'}.",
+            )
+        max_bytes = int(app_settings.voice_max_audio_bytes)
+        raw_bytes = await audio_file.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            del raw_bytes
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Audio upload exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB).",
+            )
+        if len(raw_bytes) == 0 and not cleaned_override:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded audio file is empty and no transcript override was provided.",
+            )
+    elif not cleaned_override:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide either a valid audio file or an editable transcript.",
+        )
+
+    resolved_transcript = cleaned_override
+    effective_lang: SupportedLanguage = language_hint
+    if not resolved_transcript:
+        if sensitive_hint or not allow_external_transcription:
+            del raw_bytes
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "External speech transcription is disabled for sensitive or restricted audio. "
+                    "Please provide or edit the transcript text manually."
+                ),
+            )
+        active_client = llm_client or GeminiStructuredClient(app_settings=app_settings)
+        try:
+            stt_result = active_client.transcribe_audio(
+                audio_bytes=raw_bytes,
+                mime_type=base_mime,
+                language_hint=language_hint,
+                allow_external=True,
+            )
+            resolved_transcript = stt_result.transcript.strip()
+            if stt_result.detected_language in ("en", "mr", "hi"):
+                effective_lang = stt_result.detected_language  # type: ignore[assignment]
+        except (GeminiUnavailableError, GeminiInvocationError, GeminiMalformedResponseError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Automated speech transcription is unavailable right now. "
+                    "Please enter or edit your complaint transcript manually."
+                ),
+            ) from exc
+        finally:
+            raw_bytes = b""
+
+    del raw_bytes
+    return _run_intake_workflow(
+        raw_text=resolved_transcript,
+        language_hint=effective_lang,
+        intake_mode="voice",
+        transcript=resolved_transcript,
+        actor=actor,
+        db=db,
+        graph=graph,
+        llm_client=llm_client,
+        app_settings=app_settings,
+        trace_manager=trace_manager,
+    )
+
+
+@router.post("/sessions", response_model=IntakeDraftResponse, status_code=status.HTTP_201_CREATED)
+def create_intake_workflow_session(
+    payload: IntakeTextRequest,
+    actor: ActorContext = Depends(require_roles("CITIZEN")),
+    db: Session = Depends(get_db),
+    graph: Any = Depends(get_intake_graph),
+    llm_client: GeminiStructuredClient | None = Depends(get_intake_llm_client),
+    app_settings: Settings = Depends(get_intake_settings),
+    trace_manager: LangSmithTraceManager = Depends(get_langsmith_trace_manager),
+) -> IntakeDraftResponse:
+    """Explicit session initiation endpoint delegating to the intake workflow orchestrator."""
+    return _run_intake_workflow(
+        raw_text=payload.text,
+        language_hint=payload.language_hint,
+        intake_mode="text",
+        transcript=None,
+        actor=actor,
+        db=db,
+        graph=graph,
+        llm_client=llm_client,
+        app_settings=app_settings,
+        trace_manager=trace_manager,
+    )
+
+
+@router.get("/sessions/{request_id}", response_model=IntakeDraftResponse)
+def get_intake_session_state(
+    request_id: str,
+    actor: ActorContext = Depends(require_roles("CITIZEN")),
+    db: Session = Depends(get_db),
+    graph: Any = Depends(get_intake_graph),
+) -> IntakeDraftResponse:
+    """Retrieve sanitized intake workflow state strictly for the owning citizen session."""
+    session_row = verify_intake_session_ownership(db, request_id=request_id, actor=actor)
+    state_values = read_authorized_checkpoint_state(
+        db,
+        compiled_graph=graph,
+        request_id=request_id,
+        actor=actor,
+    )
+    return _serialize_draft_response(session_row=session_row, state=state_values)
+
+
+@router.post("/{request_id}/clarify", response_model=IntakeDraftResponse)
+def submit_intake_clarification(
+    request_id: str,
+    payload: IntakeClarifyRequest,
+    actor: ActorContext = Depends(require_roles("CITIZEN")),
+    db: Session = Depends(get_db),
+    graph: Any = Depends(get_intake_graph),
+    llm_client: GeminiStructuredClient | None = Depends(get_intake_llm_client),
+    app_settings: Settings = Depends(get_intake_settings),
+    trace_manager: LangSmithTraceManager = Depends(get_langsmith_trace_manager),
+) -> IntakeDraftResponse:
+    """Resume an interrupted intake workflow with a citizen clarification reply."""
+    session_row = verify_intake_session_ownership(db, request_id=request_id, actor=actor)
+    if session_row.status == "SUBMITTED" or session_row.grievance_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot clarify an intake session that has already been confirmed and submitted.",
+        )
+
+    with trace_manager.trace_workflow(
+        request_id=request_id,
+        workflow_name="intake_clarify_workflow",
+        agent_name="clarification_agent",
+        language=session_row.language_hint,
+        text_for_screening=payload.response_text,
+        existing_sensitive=session_row.sensitive,
+        existing_identity_hiding=session_row.identity_hiding,
+    ) as trace_handle:
+        graph.invoke(
+            Command(resume={"action": "clarify", "citizen_response": payload.response_text}),
+            {
+                "configurable": {
+                    "thread_id": request_id,
+                    "db": db,
+                    "actor": actor,
+                    "llm_client": llm_client,
+                    "app_settings": app_settings,
+                    "commit_audit": False,
+                }
+            },
+        )
+
+        snapshot = graph.get_state({"configurable": {"thread_id": request_id}})
+        state_values = dict(snapshot.values) if isinstance(snapshot.values, dict) else {}
+        trace_url = trace_manager.finalize_handle_from_state(
+            trace_handle,
+            state=state_values,
+            agent_name="clarification_agent",
+        )
+
+    write_audit_event(
+        db,
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        agent_name="clarification_agent",
+        model_version="langgraph-intake-v1",
+        action="INTAKE_CLARIFICATION_APPLIED",
+        entity_type="intake_session",
+        entity_id=request_id,
+        confidence=float(state_values.get("classification_confidence") or 0.0),
+        reasoning_summary="Processed citizen clarification reply and re-evaluated classification and policy.",
+        policy_rule=",".join(state_values.get("policy_reason_codes") or ["CLARIFICATION_TURN"]),
+        input_ref=request_id,
+        output_ref=str(state_values.get("status") or "CLARIFICATION_APPLIED"),
+        result="PENDING_REVIEW",
+    )
+    _sync_session_from_state(
+        db,
+        session_row,
+        state_values,
+        trace_enabled=bool(trace_url is not None),
+    )
+    return _serialize_draft_response(
+        session_row=session_row,
+        state=state_values,
+        trace_url=trace_url,
+    )
+
+
+@router.post("/{request_id}/confirm", response_model=IntakeConfirmResponse)
+def confirm_intake_submission(
+    request_id: str,
+    payload: IntakeConfirmRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    actor: ActorContext = Depends(require_roles("CITIZEN")),
+    db: Session = Depends(get_db),
+    graph: Any = Depends(get_intake_graph),
+    llm_client: GeminiStructuredClient | None = Depends(get_intake_llm_client),
+    app_settings: Settings = Depends(get_intake_settings),
+    trace_manager: LangSmithTraceManager = Depends(get_langsmith_trace_manager),
+) -> IntakeConfirmResponse:
+    """Explicitly confirm the citizen-reviewed draft and persist the Grievance via Layer 2."""
+    session_row = verify_intake_session_ownership(db, request_id=request_id, actor=actor)
+    if not payload.confirmed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit citizen confirmation (confirmed=true) is required before grievance submission.",
+        )
+
+    # Idempotent replay guard 1: existing grievance linked to this IntakeSession
+    if session_row.grievance_id is not None:
+        existing = db.get(Grievance, session_row.grievance_id)
+        if existing is not None:
+            state_values = read_authorized_checkpoint_state(
+                db,
+                compiled_graph=graph,
+                request_id=request_id,
+                actor=actor,
+            )
+            return _serialize_confirm_response(
+                db,
+                grievance=existing,
+                session_row=session_row,
+                state=state_values,
+            )
+
+    # Idempotent replay guard 2: caller-supplied Idempotency-Key matching this session's grievance
+    if idempotency_key:
+        by_idem = db.scalar(
+            select(Grievance).where(
+                Grievance.idempotency_key == idempotency_key,
+                Grievance.citizen_session_id == session_row.citizen_session_id,
+            )
+        )
+        if by_idem is not None:
+            state_values = read_authorized_checkpoint_state(
+                db,
+                compiled_graph=graph,
+                request_id=request_id,
+                actor=actor,
+            )
+            return _serialize_confirm_response(
+                db,
+                grievance=by_idem,
+                session_row=session_row,
+                state=state_values,
+            )
+
+    draft_dict = payload.draft.model_dump() if payload.draft is not None else {}
+    screening_text = " ".join(
+        str(v)
+        for v in (
+            draft_dict.get("description") or "",
+            draft_dict.get("broad_location_locality") or "",
+            draft_dict.get("broad_location_taluka") or "",
+        )
+        if v
+    )
+
+    with trace_manager.trace_workflow(
+        request_id=request_id,
+        workflow_name="intake_confirm_workflow",
+        agent_name="grievance_coordination_agent",
+        language=payload.language or session_row.language_hint,
+        text_for_screening=screening_text,
+        existing_sensitive=session_row.sensitive,
+        existing_identity_hiding=session_row.identity_hiding,
+    ) as trace_handle:
+        graph.invoke(
+            Command(
+                resume={
+                    "action": "confirm",
+                    "confirmed": True,
+                    "language": payload.language,
+                    "draft": draft_dict,
+                }
+            ),
+            {
+                "configurable": {
+                    "thread_id": request_id,
+                    "db": db,
+                    "actor": actor,
+                    "llm_client": llm_client,
+                    "app_settings": app_settings,
+                    "chroma_persist_directory": app_settings.chroma_persist_directory,
+                    "sla_model_path": app_settings.sla_model_path,
+                }
+            },
+        )
+
+        db.refresh(session_row)
+        if not session_row.grievance_id:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Confirmed grievance persistence did not complete cleanly.",
+            )
+        grievance = db.get(Grievance, session_row.grievance_id)
+        if grievance is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Confirmed grievance record could not be located.",
+            )
+
+        state_values = read_authorized_checkpoint_state(
+            db,
+            compiled_graph=graph,
+            request_id=request_id,
+            actor=actor,
+        )
+        if (
+            int(state_values.get("clarification_turn_count") or session_row.clarification_round or 0) > 0
+            or bool(state_values.get("clarification_history"))
+        ) and not has_recent_notification(
+            db,
+            grievance_id=grievance.grievance_id,
+            event_type="CLARIFICATION_REQUESTED",
+            recipient_role="CITIZEN",
+        ):
+            send_mock_notification(
+                db,
+                grievance=grievance,
+                event_type="CLARIFICATION_REQUESTED",
+                recipient_role="CITIZEN",
+                channel="SIMULATED_PORTAL_SINK",
+                message=(
+                    f"Intake clarification completed prior to submission on {grievance.public_reference}."
+                ),
+            )
+            db.commit()
+        trace_url = trace_manager.finalize_handle_from_state(
+            trace_handle,
+            state=state_values,
+            agent_name="grievance_coordination_agent",
+        )
+
+    return _serialize_confirm_response(
+        db,
+        grievance=grievance,
+        session_row=session_row,
+        state=state_values,
+        trace_url=trace_url,
+    )

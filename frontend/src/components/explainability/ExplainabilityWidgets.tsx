@@ -8,9 +8,15 @@ import type {
 } from '../../types/grievance';
 import { AiRecommendationTag, ConfidenceBadge } from '../common/StatusBadges';
 
-const NODE_LABELS: Record<WorkflowStepTrace['node_name'], string> = {
+const NODE_LABELS: Record<string, string> = {
   intake: 'Intake Agent',
+  language_understanding: 'Language Understanding Agent',
+  information_extraction: 'Information Extraction Agent',
+  clarification: 'Clarification Agent',
+  category_classification: 'Category Classification Agent',
+  policy_validation: 'Policy & Sensitivity Agent',
   policy_sensitivity: 'Policy & Sensitivity Agent',
+  confirmation_gate: 'Citizen Confirmation Gate',
   rag: 'RAG Case Memory Agent',
   duplicate_detection: 'Duplicate Detection Agent',
   department_assignment: 'Department Assignment Agent',
@@ -48,7 +54,7 @@ export function AgentPipelineView({
           </a>
         ) : (
           <span className="rounded-md border border-[#818CF8]/30 bg-[#F5F3FF] px-2.5 py-0.5 text-[11px] font-medium text-[#171B3D]/80 dark:border-[#A78BFA]/25 dark:bg-[#0B1026]/80 dark:text-[#D8DCEB]">
-            LangSmith Trace Ready (Backend Pending)
+            Internal Trace Only (Privacy / Config Protected)
           </span>
         )}
       </div>
@@ -64,7 +70,7 @@ export function AgentPipelineView({
                 <span className="mr-1.5 font-mono text-[11px] text-[#818CF8] dark:text-[#A78BFA]">
                   0{idx + 1}
                 </span>
-                {NODE_LABELS[step.node_name]}
+                {NODE_LABELS[step.node_name] ?? step.node_name}
               </span>
               <span
                 className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
@@ -175,9 +181,14 @@ export function PrecedentEvidenceList({ precedents }: { precedents: RagPrecedent
                 <span className="font-mono text-xs font-semibold text-[#171B3D] dark:text-[#F5F3FF]">
                   {item.historical_case_id}
                 </span>
-                <span className="rounded-full border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#4C1D95] dark:text-[#E9D5FF]">
-                  {t.explainability.similarityScore}: {Math.round(item.similarity_score * 100)}%
-                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded border border-[#818CF8]/35 bg-[#F5F3FF] px-2 py-0.5 text-[10px] font-medium text-[#171B3D] dark:border-[#A78BFA]/25 dark:bg-[#0B1026] dark:text-[#D8DCEB]">
+                    Untrusted Reference · Policy Override Disabled
+                  </span>
+                  <span className="rounded-full border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#4C1D95] dark:text-[#E9D5FF]">
+                    {t.explainability.similarityScore}: {Math.round(item.similarity_score * 100)}%
+                  </span>
+                </div>
               </div>
               <p className="mt-1.5 text-xs text-[#0B1026] dark:text-[#F5F3FF]">{item.matched_excerpt}</p>
               <p className="mt-1 text-xs text-[#171B3D]/70 dark:text-[#D8DCEB]/80">

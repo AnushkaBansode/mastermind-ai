@@ -1,5 +1,7 @@
+import { useEffect, useState } from 'react';
 import { AlertTriangle, Bot, Info, ShieldAlert, Sparkles } from 'lucide-react';
 import { useLanguage } from '../../context/LanguageContext';
+import { checkBackendHealth, isDemoPreviewEnabled } from '../../services/apiClient';
 import type { GrievanceStatus, RiskBand } from '../../types/grievance';
 
 export function ChessEmblem({ className = 'h-9 w-9' }: { className?: string }) {
@@ -138,6 +140,26 @@ export function SensitiveLockBadge({ label }: { label: string }) {
 
 export function DemoNoticeBanner() {
   const { t } = useLanguage();
+  const previewConfigured = isDemoPreviewEnabled();
+  const [backendConnected, setBackendConnected] = useState(!previewConfigured);
+
+  useEffect(() => {
+    if (!previewConfigured) return;
+    let active = true;
+    void checkBackendHealth().then((healthy) => {
+      if (active && healthy) {
+        setBackendConnected(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [previewConfigured]);
+
+  if (!previewConfigured || backendConnected) {
+    return null;
+  }
+
   return (
     <div
       role="status"

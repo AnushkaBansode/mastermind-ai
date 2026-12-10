@@ -136,8 +136,11 @@ class CheckpointManager:
         if self._checkpointer is not None:
             return self._checkpointer
 
+        if self._settings.is_production():
+            self._settings.validate_production_configuration()
+
         if not self._settings.is_postgres_configured():
-            if not self._allow_in_memory_fallback:
+            if self._settings.is_production() or not self._allow_in_memory_fallback:
                 raise RuntimeError(
                     "DATABASE_URL is required for persistent PostgreSQL checkpointing."
                 )

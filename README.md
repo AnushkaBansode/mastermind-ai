@@ -81,7 +81,42 @@ MASTERmind-AI/
 
 ## 🚀 Project Status
 
-Currently under development as part of HackFusion 4.0.
+Layers 1, 2, and 3 (Data Foundation, PostgreSQL Policy Core, and Multi-Agent LangGraph Intake + Frontend Integration + LangSmith Observability) are implemented and verified.
+
+## 🔭 Observability (LangSmith)
+
+### Configuration
+Copy `.env.example` to `.env` (never commit `.env` or expose API keys) and configure:
+
+```env
+LANGCHAIN_TRACING_V2=true
+LANGCHAIN_API_KEY=<your-langsmith-api-key>
+LANGCHAIN_PROJECT=mastermind-ai
+LANGCHAIN_ENDPOINT=https://api.smith.langchain.com
+```
+
+### Viewing Traces
+- Non-sensitive citizen workflows emit redacted trace metadata (`workflow_run_id`, `agent_name`, `model_name`, `language`, `classification_confidence`, `policy_decision`, `execution_status`, `timestamp`).
+- Eligible responses include `langsmith_trace_url`, which links directly to the run inside your LangSmith project (`LANGCHAIN_PROJECT`).
+
+### Privacy & Sensitive-Case Exclusion
+- Direct PII (`phone`, `email`, 12-digit IDs, name/address hints) and internal checkpoint/secret keys are scrubbed by `sanitize_payload_for_langsmith` before external export.
+- Any complaint flagged `sensitive=True` or `identity_hiding=True` automatically disables LangSmith tracing (`tracing_context(enabled=False)`), sets `external_tracing_enabled=False`, and omits `langsmith_trace_url`.
+- If LangSmith is disabled or unreachable, the grievance workflow continues running safely without error.
+
+## 🧪 Running the Complete Test Suite
+
+### Backend Tests (Layers 1 – 3.10)
+```powershell
+python -m pytest tests/ -v
+```
+
+### Frontend Tests, Typecheck & Production Build
+```powershell
+npm --prefix frontend run typecheck
+npm --prefix frontend run test
+npm --prefix frontend run build
+```
 
 ## 👥 Team
 

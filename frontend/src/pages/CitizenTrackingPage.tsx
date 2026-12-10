@@ -1,13 +1,16 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Bell, History, Search } from 'lucide-react';
+import { AlertCircle, Bell, History, Search } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
+import { getLastPublicReference, isDemoPreviewEnabled } from '../services/apiClient';
 import { grievanceService } from '../services/grievanceService';
 import type { GrievanceCase } from '../types/grievance';
 import { SensitiveLockBadge, StatusChip } from '../components/common/StatusBadges';
 import {
   AgentPipelineView,
+  DuplicateClusterCard,
   ExplainabilityPanel,
+  PrecedentEvidenceList,
 } from '../components/explainability/ExplainabilityWidgets';
 import { SlaRiskCard } from '../components/sla/SlaRiskCard';
 import {
@@ -23,29 +26,40 @@ export function CitizenTrackingPage() {
   const { referenceId } = useParams<{ referenceId?: string }>();
   const navigate = useNavigate();
   const { t } = useLanguage();
+  const showPreviewRefs = isDemoPreviewEnabled();
 
-  const [query, setQuery] = useState(referenceId ?? 'GRV-PREVIEW-001');
+  const [query, setQuery] = useState(
+    referenceId ?? getLastPublicReference() ?? (showPreviewRefs ? 'GRV-PREVIEW-001' : '')
+  );
   const [grievance, setGrievance] = useState<GrievanceCase | null>(null);
   const [loading, setLoading] = useState(false);
   const [searched, setSearched] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fetchCase = async (ref: string) => {
     if (!ref.trim()) return;
     setLoading(true);
     setSearched(true);
+    setErrorMessage(null);
     try {
       const result = await grievanceService.getGrievanceByReference(ref);
       setGrievance(result);
+    } catch (err) {
+      setGrievance(null);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to retrieve grievance status.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    const initialRef = referenceId ?? 'GRV-PREVIEW-001';
+    const initialRef =
+      referenceId ?? getLastPublicReference() ?? (showPreviewRefs ? 'GRV-PREVIEW-001' : '');
     setQuery(initialRef);
-    void fetchCase(initialRef);
-  }, [referenceId]);
+    if (initialRef) {
+      void fetchCase(initialRef);
+    }
+  }, [referenceId, showPreviewRefs]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -90,26 +104,38 @@ export function CitizenTrackingPage() {
           </button>
         </form>
 
-        <div className="mt-3.5 flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-[#171B3D]/70 dark:text-[#D8DCEB]/75">{t.tracking.quickSamplesLabel}</span>
-          {PREVIEW_REFERENCES.map((ref) => (
-            <button
-              key={ref}
-              type="button"
-              onClick={() => navigate(`/track/${ref}`)}
-              className="rounded-md border border-[#818CF8]/35 bg-white px-2.5 py-1 font-mono text-xs font-semibold text-[#171B3D] transition-colors hover:border-[#A78BFA] hover:bg-[#F5F3FF] dark:border-[#A78BFA]/30 dark:bg-[#0B1026]/85 dark:text-[#D8DCEB] dark:hover:border-[#A78BFA] dark:hover:text-[#F5F3FF]"
-            >
-              {ref}
-            </button>
-          ))}
-        </div>
+        {showPreviewRefs ? (
+          <div className="mt-3.5 flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-[#171B3D]/70 dark:text-[#D8DCEB]/75">{t.tracking.quickSamplesLabel}</span>
+            {PREVIEW_REFERENCES.map((ref) => (
+              <button
+                key={ref}
+                type="button"
+                onClick={() => navigate(`/track/${ref}`)}
+                className="rounded-md border border-[#818CF8]/35 bg-white px-2.5 py-1 font-mono text-xs font-semibold text-[#171B3D] transition-colors hover:border-[#A78BFA] hover:bg-[#F5F3FF] dark:border-[#A78BFA]/30 dark:bg-[#0B1026]/85 dark:text-[#D8DCEB] dark:hover:border-[#A78BFA] dark:hover:text-[#F5F3FF]"
+              >
+                {ref}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </section>
+
+      {errorMessage ? (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-rose-400/70 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-500/50 dark:bg-rose-950/60 dark:text-rose-200"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{errorMessage}</span>
+        </div>
+      ) : null}
 
       {loading ? (
         <p className="text-sm text-[#171B3D]/80 dark:text-[#D8DCEB]">{t.common.loading}</p>
       ) : null}
 
-      {!loading && searched && !grievance ? (
+      {!loading && !errorMessage && searched && !grievance ? (
         <CelestialEmptyState
           title={t.tracking.notFoundTitle}
           description={t.tracking.notFoundBody}
@@ -212,10 +238,20 @@ export function CitizenTrackingPage() {
                 <ul className="space-y-2.5">
                   {grievance.notifications.map((notif) => (
                     <li key={notif.notification_id} className="midnights-subcard rounded-xl p-3.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="rounded border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#4C1D95] dark:text-[#E9D5FF]">
-                          {notif.channel}
-                        </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#4C1D95] dark:text-[#E9D5FF]">
+                            {notif.channel}
+                          </span>
+                          {notif.event_type ? (
+                            <span className="rounded border border-[#818CF8]/35 bg-[#F5F3FF] px-2 py-0.5 font-mono text-[10px] font-medium text-[#171B3D] dark:border-[#A78BFA]/25 dark:bg-[#171B3D] dark:text-[#D8DCEB]">
+                              {notif.event_type}
+                            </span>
+                          ) : null}
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-[#4C1D95] dark:text-[#A78BFA]">
+                            SIMULATED
+                          </span>
+                        </div>
                         <span className="text-[11px] text-[#171B3D]/65 dark:text-[#D8DCEB]/70">
                           {new Date(notif.created_at).toLocaleString()}
                         </span>
@@ -234,6 +270,15 @@ export function CitizenTrackingPage() {
 
           <SlaRiskCard prediction={grievance.sla_prediction} />
           <ExplainabilityPanel data={grievance.explainability} />
+          {grievance.precedents.length > 0 ? (
+            <PrecedentEvidenceList precedents={grievance.precedents} />
+          ) : null}
+          {grievance.root_incident_id || grievance.duplicate_candidates.length > 0 ? (
+            <DuplicateClusterCard
+              rootIncidentId={grievance.root_incident_id}
+              candidates={grievance.duplicate_candidates}
+            />
+          ) : null}
           <AgentPipelineView
             steps={grievance.workflow_trace}
             langsmithUrl={grievance.langsmith_trace_url}
