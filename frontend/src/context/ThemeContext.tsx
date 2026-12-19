@@ -19,7 +19,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore storage access errors
     }
-    return 'dark';
+    return 'light';
   });
 
   useEffect(() => {

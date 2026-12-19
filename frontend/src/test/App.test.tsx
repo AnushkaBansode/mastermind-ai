@@ -23,21 +23,21 @@ describe('MASTERmind AI Frontend Foundation', () => {
     document.documentElement.classList.remove('dark');
   });
 
-  it('defaults to Midnight dark mode and toggles between light and dark themes', () => {
-    renderAt('/');
-    expect(document.documentElement.classList.contains('dark')).toBe(true);
-
-    const toLightBtn = screen.getByRole('button', { name: /switch to light theme/i });
-    fireEvent.click(toLightBtn);
+  it('defaults to light theme and toggles between light and dark themes', () => {
+    renderAt('/submit');
     expect(document.documentElement.classList.contains('dark')).toBe(false);
 
     const toDarkBtn = screen.getByRole('button', { name: /switch to dark theme/i });
     fireEvent.click(toDarkBtn);
     expect(document.documentElement.classList.contains('dark')).toBe(true);
+
+    const toLightBtn = screen.getByRole('button', { name: /switch to light theme/i });
+    fireEvent.click(toLightBtn);
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
   });
 
   it('localizes UI across English, Marathi, and Hindi', () => {
-    renderAt('/');
+    renderAt('/submit');
     const selector = screen.getByLabelText(/language/i);
 
     fireEvent.change(selector, { target: { value: 'mr' } });
@@ -51,7 +51,7 @@ describe('MASTERmind AI Frontend Foundation', () => {
   });
 
   it('requires explicit citizen confirmation before creating a grievance from text intake', async () => {
-    renderAt('/');
+    renderAt('/submit');
 
     fireEvent.change(screen.getByLabelText(/describe your grievance/i), {
       target: { value: 'Utility disruption in Sample Block C since yesterday.' },
@@ -77,7 +77,7 @@ describe('MASTERmind AI Frontend Foundation', () => {
   });
 
   it('supports multilingual voice mode with an editable transcript', () => {
-    renderAt('/');
+    renderAt('/submit');
     fireEvent.click(screen.getByRole('tab', { name: /voice input/i }));
     fireEvent.click(screen.getByRole('button', { name: /simulate voice transcription/i }));
 

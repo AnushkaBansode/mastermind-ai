@@ -1,7 +1,5 @@
-import { useEffect, useState } from 'react';
-import { AlertTriangle, Bot, Info, ShieldAlert, Sparkles } from 'lucide-react';
+import { AlertTriangle, Bot, ShieldAlert } from 'lucide-react';
 import { useLanguage } from '../../context/LanguageContext';
-import { checkBackendHealth, isDemoPreviewEnabled } from '../../services/apiClient';
 import type { GrievanceStatus, RiskBand } from '../../types/grievance';
 
 export function ChessEmblem({ className = 'h-9 w-9' }: { className?: string }) {
@@ -139,49 +137,5 @@ export function SensitiveLockBadge({ label }: { label: string }) {
 }
 
 export function DemoNoticeBanner() {
-  const { t } = useLanguage();
-  const previewConfigured = isDemoPreviewEnabled();
-  const [backendConnected, setBackendConnected] = useState(!previewConfigured);
-
-  useEffect(() => {
-    if (!previewConfigured) return;
-    let active = true;
-    void checkBackendHealth().then((healthy) => {
-      if (active && healthy) {
-        setBackendConnected(true);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [previewConfigured]);
-
-  if (!previewConfigured || backendConnected) {
-    return null;
-  }
-
-  return (
-    <div
-      role="status"
-      className="midnights-card mb-6 flex items-start gap-3 rounded-xl px-4 py-3 text-sm"
-    >
-      <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#A78BFA]/15 text-[#5B21B6] dark:bg-[#A78BFA]/20 dark:text-[#A78BFA]">
-        <Info className="h-3.5 w-3.5" aria-hidden="true" />
-      </div>
-      <div>
-        <div className="flex flex-wrap items-center gap-2">
-          <p className="font-semibold text-[#0B1026] dark:text-[#F5F3FF]">
-            {t.banners.demoPreviewTitle}
-          </p>
-          <span className="inline-flex items-center gap-1 rounded-full border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#4C1D95] dark:text-[#D8DCEB]">
-            <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
-            Preview
-          </span>
-        </div>
-        <p className="mt-0.5 text-xs leading-relaxed text-[#171B3D]/80 dark:text-[#D8DCEB]/85">
-          {t.banners.demoPreviewBody}
-        </p>
-      </div>
-    </div>
-  );
+  return null;
 }

@@ -1,7 +1,7 @@
 export const en = {
   brand: {
     name: 'MASTERmind AI',
-    tagline: 'Every Complaint Has a Strategy. Every Voice Deserves a Resolution.',
+    tagline: 'From Grievance to Verified Resolution.',
     subtitle: 'Agentic Grievance Redressal Ecosystem',
   },
   nav: {
@@ -18,9 +18,9 @@ export const en = {
     portalGroupAdmin: 'Administration & Oversight',
   },
   banners: {
-    demoPreviewTitle: 'Frontend Preview Mode Active',
+    demoPreviewTitle: 'Service Status',
     demoPreviewBody:
-      'Displaying clearly labelled UI preview placeholders until FastAPI and the official HackFusion CSV files (data/raw/) are connected. No official category, department, sensitivity, or SLA rules are hardcoded.',
+      'Grievance categories, routing, and SLA policies are resolved dynamically from the connected backend service.',
     simulatedChannelNote: 'Simulated Notification Channel (No external SMS/email sent)',
     aiRecommendationDisclaimer: 'AI Recommendation — Not a verified fact or final legal decision',
   },

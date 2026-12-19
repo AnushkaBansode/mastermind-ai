@@ -302,6 +302,14 @@ function normalizeHumanReviewTask(
 }
 
 export const grievanceService = {
+  /**
+   * Fetches categories strictly from the live backend API (GET /api/categories).
+   * Never falls back to fabricated placeholder fixtures.
+   */
+  async listCategoriesLive(): Promise<CategoryMasterRecord[]> {
+    return apiRequest<CategoryMasterRecord[]>('/api/categories');
+  },
+
   async listCategories(): Promise<CategoryMasterRecord[]> {
     try {
       return await apiRequest<CategoryMasterRecord[]>('/api/categories');

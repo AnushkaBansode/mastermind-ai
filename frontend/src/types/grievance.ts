@@ -18,6 +18,13 @@ export type ActorType = 'AI_SYSTEM' | 'CITIZEN' | 'OFFICER' | 'SUPERVISOR' | 'HU
 export type StaffRole = 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER';
 export type BackendAuthMode = 'development' | 'production' | 'unknown';
 
+export interface ActorIdentity {
+  actor_type: ActorType;
+  actor_id: string;
+  department_id?: string | null;
+  session_id?: string | null;
+}
+
 /**
  * Mirrors the columns specified in the HackFusion Participant Dataset Usage Guide
  * for grievance_category_master.csv without hardcoding values.
@@ -27,12 +34,14 @@ export interface CategoryMasterRecord {
   category: string;
   subcategory: string;
   responsible_department_id: string;
+  responsible_department?: string;
   default_assignee: string;
   sla_days: number | null;
   sensitive: boolean;
   identity_hiding: boolean;
   default_priority: string;
   auto_resolution_allowed: boolean;
+  policy_note?: string;
   is_demo_placeholder?: boolean;
 }
 

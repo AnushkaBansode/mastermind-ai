@@ -285,7 +285,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    renderAt('/');
+    renderAt('/submit');
 
     fireEvent.change(screen.getByLabelText(/describe your grievance/i), {
       target: { value: 'आमच्या road वर potholes आहेत.' },
@@ -410,7 +410,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const firstView = renderAt('/');
+    const firstView = renderAt('/submit');
     await waitFor(() => {
       expect(screen.getByText(/restored your active intake draft session/i)).toBeInTheDocument();
     });
@@ -430,7 +430,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     // Session expired 410 recovery path
     restoreMode = 'expired';
     window.sessionStorage.setItem('mastermind_active_intake_request_id', 'req-restore-99');
-    renderAt('/');
+    renderAt('/submit');
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/session expired/i);
     });
@@ -1107,7 +1107,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const intakeView = renderAt('/');
+    const intakeView = renderAt('/submit');
     fireEvent.click(screen.getByRole('tab', { name: /voice input/i }));
     const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
     const audioFile = new File(['WEBM'], 'marathi-voice.webm', { type: 'audio/webm' });

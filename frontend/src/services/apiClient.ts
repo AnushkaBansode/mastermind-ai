@@ -1,4 +1,4 @@
-import type { ActorType, BackendAuthMode, StaffRole } from '../types/grievance';
+import type { ActorIdentity, ActorType, BackendAuthMode, StaffRole } from '../types/grievance';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8000';
 const CITIZEN_AUTH_STORAGE_KEY = 'mastermind_citizen_auth';
@@ -138,6 +138,40 @@ export function getAnyCachedStaffSession(): StoredStaffSession | null {
     if (found) return found;
   }
   return null;
+}
+
+export function getCachedCitizenAuth(): StoredCitizenAuth | null {
+  const raw = safeReadSessionStorage(CITIZEN_AUTH_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as StoredCitizenAuth;
+    if (parsed.accessToken && parsed.actorId && parsed.sessionId) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function getAuthenticatedActor(role: ActorType): Promise<ActorIdentity | null> {
+  let token: string | null = null;
+  if (role === 'CITIZEN') {
+    token = getCachedCitizenAuth()?.accessToken ?? null;
+  } else {
+    token = safeReadSessionStorage(`${ROLE_AUTH_STORAGE_PREFIX}${role}`);
+  }
+  if (!token) return null;
+  try {
+    const response = await fetch(`${getApiBaseUrl()}/api/auth/me`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) return null;
+    return (await response.json()) as ActorIdentity;
+  } catch {
+    return null;
+  }
 }
 
 function notifyWindowEvent(name: string, detail?: unknown): void {
