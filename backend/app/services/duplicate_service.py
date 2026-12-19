@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 import re
 import time
 from typing import Any
+import unicodedata
 
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, ConfigDict, Field
@@ -84,6 +85,11 @@ _STOPWORDS = frozenset(
 
 _GEO_GENERIC_WORDS = frozenset({"road", "rd", "street", "st", "chowk", "ward", "area", "locality", "nagar"})
 
+_LOCALITY_ALIASES: dict[str, str] = {
+    "vazirabad": "wazirabad",
+    "wazirabad": "wazirabad",
+}
+
 
 @dataclass(frozen=True)
 class DuplicateScoringConfig:
@@ -98,6 +104,27 @@ class DuplicateScoringConfig:
     min_geo_threshold: float = 0.50
     temporal_window_days: float = 14.0
     max_candidates_scan: int = 100
+
+    def __post_init__(self) -> None:
+        weights = (self.semantic_weight, self.geo_weight, self.temporal_weight)
+        if any(w < 0.0 for w in weights):
+            raise ValueError("Scoring weights must be non-negative.")
+        if abs(sum(weights) - 1.0) > 1e-6:
+            raise ValueError("Scoring weights must sum to 1.0.")
+        for name, val in (
+            ("duplicate_link_threshold", self.duplicate_link_threshold),
+            ("candidate_display_threshold", self.candidate_display_threshold),
+            ("min_semantic_threshold", self.min_semantic_threshold),
+            ("min_geo_threshold", self.min_geo_threshold),
+        ):
+            if not (0.0 <= val <= 1.0):
+                raise ValueError(f"{name} must be between 0.0 and 1.0.")
+        if self.candidate_display_threshold > self.duplicate_link_threshold:
+            raise ValueError("candidate_display_threshold cannot exceed duplicate_link_threshold.")
+        if self.temporal_window_days <= 0.0:
+            raise ValueError("temporal_window_days must be positive.")
+        if self.max_candidates_scan < 1:
+            raise ValueError("max_candidates_scan must be at least 1.")
 
 
 class DuplicateCandidateOut(BaseModel):
@@ -118,8 +145,10 @@ class DuplicateCandidateOut(BaseModel):
 def _normalize_location(value: str | None) -> str:
     if not value:
         return ""
-    cleaned = re.sub(r"[^a-z0-9\s]", " ", value.lower())
-    return re.sub(r"\s+", " ", cleaned).strip()
+    nfkc = unicodedata.normalize("NFKC", value)
+    cleaned = re.sub(r"[^a-z0-9\u0900-\u097f\s]", " ", nfkc.lower())
+    tokens = [_LOCALITY_ALIASES.get(tok, tok) for tok in cleaned.split()]
+    return " ".join(tokens).strip()
 
 
 def _is_matchable_location(value: str | None) -> bool:
@@ -138,7 +167,8 @@ def _location_tokens(value: str | None) -> set[str]:
 
 
 def _issue_tokens(text: str) -> set[str]:
-    cleaned = re.sub(r"[^a-z0-9\u0900-\u097f\s]", " ", text.lower())
+    nfkc = unicodedata.normalize("NFKC", text)
+    cleaned = re.sub(r"[^a-z0-9\u0900-\u097f\s]", " ", nfkc.lower())
     tokens = set()
     for tok in cleaned.split():
         if tok in _STOPWORDS or len(tok) <= 2:
@@ -156,8 +186,8 @@ def _issue_tokens(text: str) -> set[str]:
 
 def compute_semantic_similarity(text_a: str, text_b: str) -> float:
     """Compute local TF-IDF cosine + normalized issue-token Jaccard similarity."""
-    a = (text_a or "").strip()
-    b = (text_b or "").strip()
+    a = unicodedata.normalize("NFKC", text_a or "").strip()
+    b = unicodedata.normalize("NFKC", text_b or "").strip()
     if not a or not b:
         return 0.0
 
@@ -231,14 +261,16 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 
 def compute_temporal_similarity(
-    dt_a: datetime,
-    dt_b: datetime,
+    dt_a: datetime | None,
+    dt_b: datetime | None,
     *,
     window_days: float = 14.0,
 ) -> tuple[float, bool, float]:
     """Compute linear decay similarity within temporal window; returns (score, in_window, delta_days)."""
+    if dt_a is None or dt_b is None or window_days <= 0:
+        return 0.0, False, 0.0
     delta_days = abs((_ensure_utc(dt_a) - _ensure_utc(dt_b)).total_seconds()) / 86400.0
-    if window_days <= 0 or delta_days > window_days:
+    if delta_days > window_days:
         return 0.0, False, round(delta_days, 2)
     score = max(0.0, 1.0 - (delta_days / window_days))
     return round(score, 4), True, round(delta_days, 2)
@@ -415,8 +447,10 @@ def build_duplicate_candidates_payload_batch(
     *,
     grievances: list[Grievance],
     actor_type: str | None = None,
+    scoring_config: DuplicateScoringConfig | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Batch-load CaseLink rows and related grievances in 2 queries (eliminating N+1 lookups)."""
+    cfg = scoring_config or DuplicateScoringConfig()
     result_map: dict[str, list[dict[str, Any]]] = {g.grievance_id: [] for g in grievances}
     if not grievances:
         return result_map
@@ -485,6 +519,7 @@ def build_duplicate_candidates_payload_batch(
             _, time_match, _ = compute_temporal_similarity(
                 target_g.created_at,
                 other_g.created_at,
+                window_days=cfg.temporal_window_days,
             )
             result_map[target_id].append(
                 DuplicateCandidateOut(
@@ -523,6 +558,7 @@ def duplicate_detection_node(
     started = time.perf_counter()
     configurable = (config or {}).get("configurable", {})
     db: Session | None = configurable.get("db")
+    scoring_config: DuplicateScoringConfig | None = configurable.get("duplicate_scoring_config")
     grievance_id = state.get("grievance_id")
 
     candidates_payload: list[dict[str, Any]] = []
@@ -536,6 +572,7 @@ def duplicate_detection_node(
                 detected = detect_and_group_duplicates(
                     db,
                     grievance=grievance,
+                    scoring_config=scoring_config,
                     commit_audit=False,
                 )
                 db.commit()

@@ -32,10 +32,15 @@ from app.db.models import AuditEvent, CaseLink, Grievance, Incident, StatusHisto
 from app.db.session import build_engine, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services.duplicate_service import (  # noqa: E402
+    DuplicateScoringConfig,
+    compute_geographical_similarity,
+    compute_semantic_similarity,
+    compute_temporal_similarity,
     detect_and_group_duplicates,
 )
 from app.services.grievance_service import (  # noqa: E402
     create_confirmed_grievance,
+    link_grievances_to_incident,
     update_grievance_status,
 )
 from app.services.langsmith_service import LangSmithTraceManager  # noqa: E402
@@ -364,3 +369,108 @@ def test_end_to_end_langgraph_duplicate_grouping_and_api_responses(dup_env):
             ).all()
         )
         assert len(audits) >= 2
+
+
+def test_duplicate_scoring_config_validation_and_signal_edge_cases():
+    with pytest.raises(ValueError, match="non-negative"):
+        DuplicateScoringConfig(semantic_weight=-0.1, geo_weight=0.6, temporal_weight=0.5)
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        DuplicateScoringConfig(semantic_weight=0.5, geo_weight=0.5, temporal_weight=0.5)
+    with pytest.raises(ValueError, match="candidate_display_threshold"):
+        DuplicateScoringConfig(candidate_display_threshold=0.8, duplicate_link_threshold=0.7)
+    with pytest.raises(ValueError, match="temporal_window_days"):
+        DuplicateScoringConfig(temporal_window_days=0.0)
+    with pytest.raises(ValueError, match="max_candidates_scan"):
+        DuplicateScoringConfig(max_candidates_scan=0)
+
+    # Empty, whitespace, and very short text
+    assert compute_semantic_similarity("", "water leak") == 0.0
+    assert compute_semantic_similarity("   ", "   ") == 0.0
+    assert 0.0 <= compute_semantic_similarity("ok", "ok") <= 1.0
+
+    # Geographic aliases (Vazirabad <-> Wazirabad), punctuation, missing/masked, taluka mismatch
+    geo_alias, match_alias = compute_geographical_similarity("Nanded", "Vazirabad", "Nanded", "Wazirabad Chowk")
+    assert match_alias is True and geo_alias >= 0.70
+
+    geo_punct, match_punct = compute_geographical_similarity("Nanded", "  Station Road!! ", "nanded", "station road")
+    assert match_punct is True and geo_punct == 1.0
+
+    assert compute_geographical_similarity("Nanded", None, "Nanded", "Station Road") == (0.0, False)
+    assert compute_geographical_similarity("Nanded", "Protected (Identity Masked)", "Nanded", "Station Road") == (0.0, False)
+    assert compute_geographical_similarity("Mudkhed", "Station Road", "Nanded", "Station Road") == (0.0, False)
+
+    # Temporal boundaries & naive vs aware UTC handling
+    now_utc = datetime.now(timezone.utc)
+    now_naive = now_utc.replace(tzinfo=None)
+    assert compute_temporal_similarity(now_utc, now_naive) == (1.0, True, 0.0)
+    score_7d, in_7d, _ = compute_temporal_similarity(now_utc, now_utc - timedelta(days=7), window_days=14.0)
+    assert in_7d is True and 0.49 <= score_7d <= 0.51
+    score_14d, in_14d, _ = compute_temporal_similarity(now_utc, now_utc - timedelta(days=14), window_days=14.0)
+    assert in_14d is True and score_14d == 0.0
+    assert compute_temporal_similarity(now_utc, now_utc - timedelta(days=14, minutes=1), window_days=14.0)[1] is False
+    assert compute_temporal_similarity(None, now_utc) == (0.0, False, 0.0)
+
+
+def test_incident_reconciliation_and_bidirectional_idempotency(dup_env):
+    _client, TestingSession = dup_env
+    actor = ActorContext(actor_type="AI_SYSTEM", actor_id="duplicate_detection_agent")
+
+    with TestingSession() as db:
+        a1 = _seed_grievance(db, session_id="s-a1", text="Broken water pipe in Vazirabad", category_id="C003", taluka="Nanded", locality="Vazirabad")
+        a2 = _seed_grievance(db, session_id="s-a2", text="Water pipe broken in Wazirabad", category_id="C003", taluka="Nanded", locality="Wazirabad")
+        b1 = _seed_grievance(db, session_id="s-b1", text="Main pipe leak at Vazirabad area", category_id="C003", taluka="Nanded", locality="Vazirabad")
+        b2 = _seed_grievance(db, session_id="s-b2", text="Pipe leaking near Vazirabad", category_id="C003", taluka="Nanded", locality="Vazirabad")
+
+        inc_a = link_grievances_to_incident(
+            db,
+            primary_id_or_ref=a1.public_reference,
+            duplicate_id_or_ref=a2.public_reference,
+            similarity_score=0.85,
+            explanation="Cluster A",
+            actor=actor,
+        )
+        inc_b = link_grievances_to_incident(
+            db,
+            primary_id_or_ref=b1.public_reference,
+            duplicate_id_or_ref=b2.public_reference,
+            similarity_score=0.84,
+            explanation="Cluster B",
+            actor=actor,
+        )
+        assert inc_a.incident_id != inc_b.incident_id
+
+        # Link A1 and B1 -> must reconcile Incident A and Incident B with zero orphaned tickets
+        merged_inc = link_grievances_to_incident(
+            db,
+            primary_id_or_ref=a1.public_reference,
+            duplicate_id_or_ref=b1.public_reference,
+            similarity_score=0.82,
+            explanation="Cross-cluster link",
+            actor=actor,
+        )
+
+        # Idempotent reverse link B1 -> A1 must NOT create duplicate CaseLink
+        link_grievances_to_incident(
+            db,
+            primary_id_or_ref=b1.public_reference,
+            duplicate_id_or_ref=a1.public_reference,
+            similarity_score=0.82,
+            explanation="Reverse duplicate link",
+            actor=actor,
+        )
+
+        for g in (a1, a2, b1, b2):
+            db.refresh(g)
+            assert g.root_incident_id == merged_inc.incident_id
+
+        db.refresh(inc_b)
+        assert inc_b.status == "MERGED"
+
+        all_links = list(db.scalars(select(CaseLink)).all())
+        assert len(all_links) == 3
+        assert all(link.root_incident_id == merged_inc.incident_id for link in all_links)
+
+        reconcile_audits = list(
+            db.scalars(select(AuditEvent).where(AuditEvent.action == "RECONCILE_INCIDENTS")).all()
+        )
+        assert len(reconcile_audits) == 1

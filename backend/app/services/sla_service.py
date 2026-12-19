@@ -36,6 +36,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agents.intake_state import IntakeState, WorkflowStepTraceEntry
@@ -473,19 +474,21 @@ def predict_sla_breach(
     """Predict SLA breach probability, risk band, and non-PII drivers for a Grievance."""
     cat = db.get(CategoryMaster, grievance.category_id) if grievance.category_id else None
     sla_days = int(cat.sla_days) if cat is not None else 5
+    raw_created_at = grievance.created_at or datetime.now(timezone.utc)
     created_at = (
-        grievance.created_at.replace(tzinfo=timezone.utc)
-        if grievance.created_at.tzinfo is None
-        else grievance.created_at.astimezone(timezone.utc)
+        raw_created_at.replace(tzinfo=timezone.utc)
+        if raw_created_at.tzinfo is None
+        else raw_created_at.astimezone(timezone.utc)
     )
     remaining_hours = _compute_remaining_hours(grievance.due_at)
-    effective_priority = cat.default_priority if cat is not None and grievance.urgency == "medium" else grievance.urgency
+    raw_urgency = (grievance.urgency or "medium").strip().lower() or "medium"
+    effective_priority = cat.default_priority if cat is not None and raw_urgency == "medium" else raw_urgency
 
     feature_row = _build_feature_row(
         category_id=grievance.category_id,
         department_id=grievance.department_id,
         priority_or_urgency=effective_priority,
-        taluka=grievance.broad_location_taluka,
+        taluka=grievance.broad_location_taluka or "Unspecified",
         sla_days=sla_days,
         sensitive=bool(grievance.sensitive),
         identity_hiding=bool(grievance.identity_hiding),
@@ -609,6 +612,27 @@ def persist_sla_prediction_and_escalation(
                 result="SUCCESS",
             )
         else:
+            previous_band = escalation_row.risk_band
+            if previous_band != prediction.risk_level:
+                write_audit_event(
+                    db,
+                    actor_type="AI_SYSTEM",
+                    actor_id="sla_prediction_agent",
+                    agent_name="sla_prediction_agent",
+                    model_version=prediction.predicted_model,
+                    action="ESCALATION_STAGE_UPDATED",
+                    entity_type="escalation",
+                    entity_id=escalation_row.escalation_id,
+                    confidence=prediction.breach_probability,
+                    reasoning_summary=(
+                        f"Escalation stage transitioned from {previous_band} to {prediction.risk_level} "
+                        f"for {grievance.public_reference}."
+                    ),
+                    policy_rule="PROACTIVE_SLA_PRE_DEADLINE_ALERT",
+                    input_ref=previous_band,
+                    output_ref=prediction.risk_level,
+                    result="SUCCESS",
+                )
             escalation_row.risk_band = prediction.risk_level
             escalation_row.reason_summary = reason_summary
 
@@ -687,7 +711,21 @@ def persist_sla_prediction_and_escalation(
             output_ref=prediction.risk_level,
             result="SUCCESS",
         )
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        existing_esc = db.scalar(
+            select(Escalation)
+            .where(Escalation.grievance_id == grievance.grievance_id)
+            .order_by(Escalation.created_at.desc())
+        )
+        existing_p = db.scalar(
+            select(SlaPrediction)
+            .where(SlaPrediction.grievance_id == grievance.grievance_id)
+            .order_by(SlaPrediction.created_at.desc())
+        )
+        return existing_p or pred_row, existing_esc
     if commit_audit:
         db.commit()
     return pred_row, escalation_row
@@ -897,6 +935,17 @@ def run_periodic_sla_sweep(
         ).all()
     )
 
+    open_gids = [g.grievance_id for g in open_grievances]
+    existing_esc_gids: set[str] = (
+        set(
+            db.scalars(
+                select(Escalation.grievance_id).where(Escalation.grievance_id.in_(open_gids))
+            ).all()
+        )
+        if open_gids
+        else set()
+    )
+
     scanned_count = 0
     warning_count = 0
     escalated_count = 0
@@ -918,16 +967,12 @@ def run_periodic_sla_sweep(
                 if remaining < 0:
                     overdue_count += 1
 
-            existing_esc_id = db.scalar(
-                select(Escalation.escalation_id).where(
-                    Escalation.grievance_id == grievance.grievance_id
-                )
-            )
+            has_existing_esc = grievance.grievance_id in existing_esc_gids
 
             should_evaluate = (
                 (remaining is not None and remaining <= warn_window)
                 or grievance.urgency == "high"
-                or existing_esc_id is not None
+                or has_existing_esc
             )
             if not should_evaluate:
                 continue
@@ -950,8 +995,9 @@ def run_periodic_sla_sweep(
             )
             if esc_row is not None and result.escalation_triggered:
                 escalated_count += 1
-                if existing_esc_id is None:
+                if not has_existing_esc:
                     new_escalations_created += 1
+                    existing_esc_gids.add(grievance.grievance_id)
             elif remaining is not None and remaining <= warn_window:
                 warning_count += 1
 
