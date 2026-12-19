@@ -324,3 +324,95 @@ def test_sensitive_safeguards_langgraph_node_rbac_and_supervisor_escalation_flow
     sup_after = client.get("/api/dashboard/sla-risk", headers=sup_hdr).json()
     matched = next(e for e in sup_after["escalations"] if e["escalation_id"] == target_esc_id)
     assert matched["acknowledged"] is True
+
+
+def test_sla_missing_features_resolved_exclusion_escalation_stage_audit_and_rbac(sla_env):
+    client, TestingSession, model_path, _report = sla_env
+    actor = ActorContext(actor_type="AI_SYSTEM", actor_id="test_seeder")
+
+    with TestingSession() as db:
+        # 1. Missing optional features (category_id=None, taluka="", created_at=None) handled safely
+        partial_grv = Grievance(
+            grievance_id=str(uuid4()),
+            public_reference="GRV-PARTIAL-01",
+            citizen_session_id="sess-partial",
+            original_text="Streetlight not working",
+            normalised_text="Streetlight not working",
+            language="en",
+            category_id=None,
+            department_id=None,
+            broad_location_taluka="",
+            broad_location_locality="",
+            urgency="high",
+            status="HUMAN_REVIEW",
+            confidence=0.5,
+            sensitive=False,
+            identity_hiding=False,
+            policy_decision="HUMAN_REVIEW",
+            policy_reason_codes_json="[]",
+            created_at=None,  # type: ignore[arg-type]
+            due_at=datetime.now(timezone.utc) + timedelta(hours=14),
+        )
+        res_partial = predict_sla_breach(db, grievance=partial_grv, model_path=model_path)
+        assert 0.0 <= res_partial.breach_probability <= 1.0
+        assert res_partial.risk_level in {"HIGH", "CRITICAL"}
+
+        # 2. Escalation stage upgrade HIGH -> CRITICAL records ESCALATION_STAGE_UPDATED audit event
+        grv = create_confirmed_grievance(
+            db,
+            actor=actor,
+            citizen_session_id="sess-stage",
+            original_text="Water pipe burst in Nanded",
+            normalised_text="Water pipe burst in Nanded",
+            language="en",
+            category_id="C003",
+            broad_location_taluka="Nanded",
+            broad_location_locality="Station Road",
+            urgency="high",
+            confidence=0.92,
+            citizen_confirmed=True,
+            idempotency_key=f"idem-{uuid4()}",
+        )
+        grv.due_at = datetime.now(timezone.utc) + timedelta(hours=15)
+        db.commit()
+
+        pred_high = predict_sla_breach(db, grievance=grv, model_path=model_path)
+        pred_high.risk_level = "HIGH"
+        pred_high.escalation_triggered = True
+        _p1, esc1 = persist_sla_prediction_and_escalation(db, grievance=grv, prediction=pred_high, commit_audit=True)
+        assert esc1 is not None and esc1.risk_band == "HIGH"
+
+        grv.due_at = datetime.now(timezone.utc) + timedelta(hours=2)
+        db.commit()
+        pred_crit = predict_sla_breach(db, grievance=grv, model_path=model_path)
+        assert pred_crit.risk_level == "CRITICAL"
+        _p2, esc2 = persist_sla_prediction_and_escalation(db, grievance=grv, prediction=pred_crit, commit_audit=True)
+        assert esc2 is not None and esc2.risk_band == "CRITICAL"
+
+        stage_audit = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.action == "ESCALATION_STAGE_UPDATED",
+                AuditEvent.entity_id == esc2.escalation_id,
+            )
+        )
+        assert stage_audit is not None
+        assert stage_audit.input_ref == "HIGH"
+        assert stage_audit.output_ref == "CRITICAL"
+
+        # 3. Resolved grievance never triggers new escalation
+        update_grievance_status(
+            db,
+            id_or_ref=grv.public_reference,
+            new_status="RESOLVED",
+            reason="Pipe repaired",
+            actor=ActorContext(actor_type="OFFICER", actor_id="off-1"),
+        )
+        db.refresh(grv)
+        pred_resolved = predict_sla_breach(db, grievance=grv, model_path=model_path)
+        assert pred_resolved.escalation_triggered is False
+
+    # 4. RBAC: citizen cannot access supervisor SLA dashboard or trigger sweep
+    cit_tok = create_access_token(actor_type="CITIZEN", actor_id="cit-1", session_id="sess-1")
+    cit_hdr = {"Authorization": f"Bearer {cit_tok}"}
+    assert client.get("/api/dashboard/sla-risk", headers=cit_hdr).status_code == 403
+    assert client.post("/api/dashboard/sla-risk/sweep", headers=cit_hdr).status_code == 403

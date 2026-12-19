@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import ActorContext
@@ -391,6 +392,10 @@ def update_grievance_status(
     return grievance
 
 
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def link_grievances_to_incident(
     db: Session,
     *,
@@ -412,10 +417,24 @@ def link_grievances_to_incident(
 
     now = datetime.now(timezone.utc)
     incident: Incident | None = None
-    if primary.root_incident_id:
-        incident = db.get(Incident, primary.root_incident_id)
-    elif duplicate.root_incident_id:
-        incident = db.get(Incident, duplicate.root_incident_id)
+    secondary_incident: Incident | None = None
+
+    primary_inc = db.get(Incident, primary.root_incident_id) if primary.root_incident_id else None
+    duplicate_inc = db.get(Incident, duplicate.root_incident_id) if duplicate.root_incident_id else None
+
+    if primary_inc is not None and duplicate_inc is not None:
+        if primary_inc.incident_id == duplicate_inc.incident_id:
+            incident = primary_inc
+        else:
+            # Reconcile two distinct clusters into the earlier-seen canonical incident
+            if _as_utc(duplicate_inc.first_seen_at) < _as_utc(primary_inc.first_seen_at):
+                incident, secondary_incident = duplicate_inc, primary_inc
+            else:
+                incident, secondary_incident = primary_inc, duplicate_inc
+    elif primary_inc is not None:
+        incident = primary_inc
+    elif duplicate_inc is not None:
+        incident = duplicate_inc
 
     if incident is None:
         safe_locality = redact_sensitive_text(
@@ -436,39 +455,97 @@ def link_grievances_to_incident(
     else:
         incident.last_seen_at = now
 
+    if secondary_incident is not None:
+        if _as_utc(secondary_incident.first_seen_at) < _as_utc(incident.first_seen_at):
+            incident.first_seen_at = secondary_incident.first_seen_at
+        if _as_utc(secondary_incident.last_seen_at) > _as_utc(incident.last_seen_at):
+            incident.last_seen_at = secondary_incident.last_seen_at
+
+        db.execute(
+            update(Grievance)
+            .where(Grievance.root_incident_id == secondary_incident.incident_id)
+            .values(root_incident_id=incident.incident_id)
+        )
+        db.execute(
+            update(CaseLink)
+            .where(CaseLink.root_incident_id == secondary_incident.incident_id)
+            .values(root_incident_id=incident.incident_id)
+        )
+        secondary_incident.status = "MERGED"
+        secondary_incident.last_seen_at = now
+        write_audit_event(
+            db,
+            actor_type=actor.actor_type,
+            actor_id=actor.actor_id,
+            action="RECONCILE_INCIDENTS",
+            entity_type="incident",
+            entity_id=incident.incident_id,
+            confidence=similarity_score,
+            reasoning_summary=(
+                f"Merged incident {secondary_incident.incident_id} into canonical incident "
+                f"{incident.incident_id} without orphaning grievances or case links."
+            ),
+            policy_rule="BR-06_PRESERVE_DUPLICATE_RECORDS",
+            input_ref=secondary_incident.incident_id,
+            output_ref=incident.incident_id,
+            result="SUCCESS",
+        )
+
     primary.root_incident_id = incident.incident_id
     duplicate.root_incident_id = incident.incident_id
 
-    db.add(
-        CaseLink(
-            grievance_id=duplicate.grievance_id,
-            related_grievance_id=primary.grievance_id,
-            root_incident_id=incident.incident_id,
-            similarity_score=similarity_score,
-            link_type="DUPLICATE_CANDIDATE",
-            explanation=explanation,
-            created_at=now,
+    existing_link = db.scalar(
+        select(CaseLink).where(
+            or_(
+                (CaseLink.grievance_id == duplicate.grievance_id)
+                & (CaseLink.related_grievance_id == primary.grievance_id),
+                (CaseLink.grievance_id == primary.grievance_id)
+                & (CaseLink.related_grievance_id == duplicate.grievance_id),
+            )
         )
     )
+    if existing_link is None:
+        db.add(
+            CaseLink(
+                grievance_id=duplicate.grievance_id,
+                related_grievance_id=primary.grievance_id,
+                root_incident_id=incident.incident_id,
+                similarity_score=similarity_score,
+                link_type="DUPLICATE_CANDIDATE",
+                explanation=explanation,
+                created_at=now,
+            )
+        )
+        write_audit_event(
+            db,
+            actor_type=actor.actor_type,
+            actor_id=actor.actor_id,
+            action="LINK_INCIDENT",
+            entity_type="incident",
+            entity_id=incident.incident_id,
+            confidence=similarity_score,
+            reasoning_summary=(
+                f"Linked {duplicate.public_reference} and {primary.public_reference} under "
+                f"root incident {incident.incident_id} while preserving both individual records."
+            ),
+            policy_rule="BR-06_PRESERVE_DUPLICATE_RECORDS",
+            input_ref=duplicate.public_reference,
+            output_ref=primary.public_reference,
+            result="SUCCESS",
+        )
+    else:
+        existing_link.root_incident_id = incident.incident_id
 
-    write_audit_event(
-        db,
-        actor_type=actor.actor_type,
-        actor_id=actor.actor_id,
-        action="LINK_INCIDENT",
-        entity_type="incident",
-        entity_id=incident.incident_id,
-        confidence=similarity_score,
-        reasoning_summary=(
-            f"Linked {duplicate.public_reference} and {primary.public_reference} under "
-            f"root incident {incident.incident_id} while preserving both individual records."
-        ),
-        policy_rule="BR-06_PRESERVE_DUPLICATE_RECORDS",
-        input_ref=duplicate.public_reference,
-        output_ref=primary.public_reference,
-        result="SUCCESS",
-    )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        refreshed = get_grievance_by_id_or_ref(db, primary_id_or_ref)
+        if refreshed.root_incident_id:
+            existing_inc = db.get(Incident, refreshed.root_incident_id)
+            if existing_inc is not None:
+                return existing_inc
+        raise
     db.refresh(incident)
     return incident
 
