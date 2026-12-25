@@ -1,7 +1,10 @@
 import {
   ApiError,
   apiRequest,
+  getEffectiveStaffRole,
+  getSavedCitizenReferences,
   isDemoPreviewEnabled,
+  saveCitizenReference,
   setActiveIntakeRequestId,
   setLastPublicReference,
   shouldFallbackToPreview,
@@ -14,23 +17,30 @@ import {
   PREVIEW_SUPERVISOR_DATA,
 } from './demoPreviewData';
 import type {
+  ActorType,
   AuditEvent,
   CategoryMasterRecord,
   DepartmentRecord,
+  DuplicateCandidate,
   GrievanceCase,
   GrievanceStatus,
   HistoricalGrievanceRecord,
   HumanReviewTask,
+  IncidentDetail,
   IntakeDraftFields,
   IntakeDraftResponse,
   NotificationRecord,
   PolicyDecisionCode,
+  RagPrecedent,
   RiskBand,
+  SlaPrediction,
   SlaSweepSummary,
   StatusTimelineEntry,
   SupervisorDashboardData,
   SupportedLanguage,
+  SystemReadinessResponse,
   UrgencyLevel,
+  WorkflowStepTrace,
 } from '../types/grievance';
 
 // In-memory preview store for interactive frontend verification when backend is offline
@@ -146,23 +156,36 @@ function normalizeGrievanceCase(
     ? (raw.audit_events as AuditEvent[])
     : auditEvents;
 
+  const resolvedPrecedents: RagPrecedent[] = Array.isArray(raw.precedents)
+    ? (raw.precedents as RagPrecedent[])
+    : [];
+  const resolvedDuplicates: DuplicateCandidate[] = Array.isArray(raw.duplicate_candidates)
+    ? (raw.duplicate_candidates as DuplicateCandidate[])
+    : [];
+  const resolvedWorkflowTrace: WorkflowStepTrace[] = Array.isArray(raw.workflow_trace)
+    ? (raw.workflow_trace as WorkflowStepTrace[])
+    : [];
+
   if (hasFullNested) {
     return {
       ...(raw as GrievanceCase),
+      resolved_at: raw.resolved_at ?? null,
       status_history: statusHistory,
       notifications,
       audit_events: resolvedAudits,
-      precedents: Array.isArray(raw.precedents) ? raw.precedents : [],
-      duplicate_candidates: Array.isArray(raw.duplicate_candidates) ? raw.duplicate_candidates : [],
-      workflow_trace: Array.isArray(raw.workflow_trace) ? raw.workflow_trace : [],
+      precedents: resolvedPrecedents,
+      duplicate_candidates: resolvedDuplicates,
+      workflow_trace: resolvedWorkflowTrace,
       langsmith_trace_url: raw.langsmith_trace_url ?? null,
     };
   }
 
   const remainingHours = computeRemainingHours(raw.due_at);
   const urgency = (raw.urgency ?? 'medium') as UrgencyLevel;
-  const riskBand: RiskBand =
-    remainingHours !== null && remainingHours <= 6
+  const isOverdueFromClock = remainingHours !== null && remainingHours < 0;
+  const riskBand: RiskBand = isOverdueFromClock
+    ? 'CRITICAL'
+    : remainingHours !== null && remainingHours <= 6
       ? 'CRITICAL'
       : remainingHours !== null && remainingHours <= 24
         ? 'HIGH'
@@ -179,6 +202,77 @@ function normalizeGrievanceCase(
   const status = (raw.status ?? 'SUBMITTED') as GrievanceStatus;
   const deptName = String(raw.department_name || raw.department_id || 'Pending Human Review');
   const catLabel = String(raw.category_label || raw.category_id || 'Unresolved (Pending Human Review)');
+
+  const rawSla = raw.sla_prediction && typeof raw.sla_prediction === 'object' ? (raw.sla_prediction as RawBackendRecord) : null;
+  const effectiveRemaining =
+    rawSla && rawSla.remaining_hours !== undefined && rawSla.remaining_hours !== null
+      ? Number(rawSla.remaining_hours)
+      : remainingHours;
+  const effectiveOverdue = effectiveRemaining !== null && effectiveRemaining < 0;
+  const effectiveRiskBand: RiskBand = effectiveOverdue
+    ? 'CRITICAL'
+    : ((rawSla?.risk_band ?? rawSla?.risk_level ?? riskBand) as RiskBand);
+  const slaState: 'WITHIN_SLA' | 'APPROACHING' | 'OVERDUE' = effectiveOverdue
+    ? 'OVERDUE'
+    : (effectiveRemaining !== null && effectiveRemaining <= 24) ||
+        effectiveRiskBand === 'HIGH' ||
+        effectiveRiskBand === 'CRITICAL'
+      ? 'APPROACHING'
+      : 'WITHIN_SLA';
+
+  const normalizedSla: SlaPrediction = rawSla
+    ? {
+        predicted_risk: Number(rawSla.predicted_risk ?? rawSla.breach_probability ?? (effectiveOverdue ? 0.98 : 0.25)),
+        risk_band: effectiveRiskBand,
+        predicted_resolution_hours:
+          rawSla.predicted_resolution_hours !== undefined && rawSla.predicted_resolution_hours !== null
+            ? Number(rawSla.predicted_resolution_hours)
+            : null,
+        due_at: rawSla.due_at ?? raw.due_at ?? null,
+        remaining_hours: effectiveRemaining,
+        is_overdue: effectiveOverdue,
+        sla_state: slaState,
+        model_version: String(rawSla.model_version ?? rawSla.predicted_model ?? 'sla-predictor'),
+        model_source: rawSla.model_source ?? undefined,
+        drivers: Array.isArray(rawSla.drivers)
+          ? (rawSla.drivers as string[])
+          : Array.isArray(rawSla.risk_factors)
+            ? (rawSla.risk_factors as string[])
+            : [`Urgency=${urgency}`, `Policy=${policyDecision}`],
+        escalation_triggered: Boolean(
+          rawSla.escalation_triggered ?? (effectiveOverdue || (effectiveRemaining !== null && effectiveRemaining <= 24))
+        ),
+        recommended_action: String(
+          rawSla.recommended_action ??
+            (effectiveOverdue
+              ? 'OVERDUE: Immediate departmental escalation and resolution action required.'
+              : status === 'HUMAN_REVIEW'
+                ? 'Queued for authorized human reviewer decision.'
+                : `Assigned to ${deptName}.`)
+        ),
+        is_demo_sla_rule: Boolean(rawSla.is_demo_sla_rule),
+        prediction_timestamp: rawSla.prediction_timestamp ?? undefined,
+      }
+    : {
+        predicted_risk: effectiveOverdue ? 0.98 : riskBand === 'CRITICAL' ? 0.9 : riskBand === 'HIGH' ? 0.65 : 0.25,
+        risk_band: effectiveRiskBand,
+        predicted_resolution_hours: null,
+        due_at: raw.due_at ?? null,
+        remaining_hours: effectiveRemaining,
+        is_overdue: effectiveOverdue,
+        sla_state: slaState,
+        model_version: 'deterministic-sla-fallback-v1',
+        model_source: 'deterministic_fallback',
+        drivers: [`Urgency=${urgency}`, `Policy=${policyDecision}`],
+        escalation_triggered: effectiveOverdue || (effectiveRemaining !== null && effectiveRemaining <= 24),
+        recommended_action: effectiveOverdue
+          ? 'OVERDUE: Immediate departmental escalation and resolution action required.'
+          : status === 'HUMAN_REVIEW'
+            ? 'Queued for authorized human reviewer decision.'
+            : `Assigned to ${deptName}.`,
+      };
+
+  const rawExp = raw.explainability && typeof raw.explainability === 'object' ? (raw.explainability as RawBackendRecord) : null;
 
   return {
     grievance_id: String(raw.grievance_id),
@@ -199,6 +293,7 @@ function normalizeGrievanceCase(
     status,
     created_at: String(raw.created_at ?? new Date().toISOString()),
     due_at: raw.due_at ?? null,
+    resolved_at: raw.resolved_at ?? null,
     sensitive,
     identity_hiding: identityHiding,
     complainant_display: String(
@@ -217,45 +312,45 @@ function normalizeGrievanceCase(
       explanation: `Deterministic policy decision: ${policyDecision} (${reasonCodes.join(', ') || 'VALIDATED'}).`,
     },
     explainability: {
-      category_reason: raw.category_id
-        ? `Category ${catLabel} validated against Category Master.`
-        : 'Category left unresolved for authorized human review.',
-      department_reason: raw.department_id
-        ? `Mapped via Category Master to ${deptName}.`
-        : 'Department assignment pending human review.',
-      sensitivity_reason: sensitive || identityHiding
-        ? 'Sensitive / identity-hiding policy safeguards active; AI auto-close blocked.'
-        : 'No sensitivity flags triggered.',
-      duplicate_reason: raw.root_incident_id
-        ? `Linked to recurring incident ${raw.root_incident_id}; ticket preserved individually.`
-        : 'No linked duplicate incident.',
-      priority_sla_reason: raw.due_at
-        ? `Urgency=${urgency}; SLA deadline set deterministically from Category Master.`
-        : `Urgency=${urgency}; SLA pending human category assignment.`,
-      confidence: Number(raw.confidence ?? 0),
-      supporting_evidence: reasonCodes.length > 0 ? reasonCodes : ['PostgreSQL verified grievance record'],
+      category_reason:
+        rawExp?.category_reason ??
+        (raw.category_id
+          ? `Category ${catLabel} validated against Category Master.`
+          : 'Category left unresolved for authorized human review.'),
+      department_reason:
+        rawExp?.department_reason ??
+        (raw.department_id
+          ? `Mapped via Category Master to ${deptName}.`
+          : 'Department assignment pending human review.'),
+      sensitivity_reason:
+        rawExp?.sensitivity_reason ??
+        (sensitive || identityHiding
+          ? 'Sensitive / identity-hiding policy safeguards active; AI auto-close blocked.'
+          : 'No sensitivity flags triggered.'),
+      duplicate_reason:
+        rawExp?.duplicate_reason ??
+        (resolvedDuplicates.length > 0
+          ? `${resolvedDuplicates.length} related grievance match(es) detected; ticket preserved individually.`
+          : raw.root_incident_id
+            ? `Linked to recurring incident ${raw.root_incident_id}; ticket preserved individually.`
+            : 'No linked duplicate incident.'),
+      priority_sla_reason:
+        rawExp?.priority_sla_reason ??
+        (raw.due_at
+          ? `Urgency=${urgency}; SLA deadline set deterministically from Category Master.`
+          : `Urgency=${urgency}; SLA pending human category assignment.`),
+      confidence: Number(rawExp?.confidence ?? raw.confidence ?? 0),
+      supporting_evidence:
+        Array.isArray(rawExp?.supporting_evidence) && rawExp.supporting_evidence.length > 0
+          ? (rawExp.supporting_evidence as string[])
+          : reasonCodes.length > 0
+            ? reasonCodes
+            : ['PostgreSQL verified grievance record'],
     },
-    precedents: [],
-    duplicate_candidates: [],
-    sla_prediction:
-      raw.sla_prediction && typeof raw.sla_prediction === 'object'
-        ? (raw.sla_prediction as GrievanceCase['sla_prediction'])
-        : {
-            predicted_risk: riskBand === 'CRITICAL' ? 0.9 : riskBand === 'HIGH' ? 0.65 : 0.25,
-            risk_band: riskBand,
-            predicted_resolution_hours: null,
-            due_at: raw.due_at ?? null,
-            remaining_hours: remainingHours,
-            model_version: 'deterministic-sla-fallback-v1',
-            model_source: 'deterministic_fallback',
-            drivers: [`Urgency=${urgency}`, `Policy=${policyDecision}`],
-            escalation_triggered: remainingHours !== null && remainingHours <= 24,
-            recommended_action:
-              status === 'HUMAN_REVIEW'
-                ? 'Queued for authorized human reviewer decision.'
-                : `Assigned to ${deptName}.`,
-          },
-    workflow_trace: [],
+    precedents: resolvedPrecedents,
+    duplicate_candidates: resolvedDuplicates,
+    sla_prediction: normalizedSla,
+    workflow_trace: resolvedWorkflowTrace,
     langsmith_trace_url: raw.langsmith_trace_url ?? null,
     status_history: statusHistory,
     notifications,
@@ -320,11 +415,33 @@ export const grievanceService = {
     }
   },
 
-  async listHistoricalGrievances(limit = 20, offset = 0): Promise<HistoricalGrievanceRecord[]> {
+  async listHistoricalGrievances(
+    limitOrParams:
+      | number
+      | { category_id?: string; department_id?: string; limit?: number; offset?: number } = 20,
+    offsetOrRole: number | ActorType = 0,
+    optionalAuthRole?: ActorType
+  ): Promise<HistoricalGrievanceRecord[]> {
+    const params =
+      typeof limitOrParams === 'number'
+        ? {
+            limit: limitOrParams,
+            offset: typeof offsetOrRole === 'number' ? offsetOrRole : 0,
+          }
+        : limitOrParams;
+    const explicitRole =
+      typeof offsetOrRole !== 'number' ? offsetOrRole : optionalAuthRole;
+    const effectiveRole =
+      explicitRole ?? getEffectiveStaffRole(['SUPERVISOR', 'OFFICER', 'HUMAN_REVIEWER']);
+    const query = new URLSearchParams();
+    if (params.category_id) query.set('category_id', params.category_id);
+    if (params.department_id) query.set('department_id', params.department_id);
+    query.set('limit', String(params.limit ?? 100));
+    query.set('offset', String(params.offset ?? 0));
     try {
       return await apiRequest<HistoricalGrievanceRecord[]>(
-        `/api/grievances/history?limit=${limit}&offset=${offset}`,
-        { requiresAuth: true, authRole: 'OFFICER' }
+        `/api/grievances/history?${query.toString()}`,
+        { requiresAuth: true, authRole: effectiveRole }
       );
     } catch (error) {
       if (shouldFallbackToPreview(error)) return [];
@@ -477,6 +594,7 @@ export const grievanceService = {
       setActiveIntakeRequestId(null);
       const normalized = normalizeGrievanceCase(raw);
       setLastPublicReference(normalized.public_reference);
+      saveCitizenReference(normalized.public_reference);
       return normalized;
     } catch (error) {
       if (shouldFallbackToPreview(error)) {
@@ -593,6 +711,8 @@ export const grievanceService = {
           is_demo_preview: true,
         };
         previewCasesStore.unshift(created);
+        setLastPublicReference(created.public_reference);
+        saveCitizenReference(created.public_reference);
         if (isSensitive) {
           previewReviewsStore.unshift({
             review_id: `REV-${Date.now()}`,
@@ -617,13 +737,23 @@ export const grievanceService = {
     }
   },
 
-  async getGrievanceByReference(referenceOrId: string): Promise<GrievanceCase | null> {
+  async getGrievanceByReference(
+    referenceOrId: string,
+    authRole: ActorType = 'CITIZEN'
+  ): Promise<GrievanceCase | null> {
     try {
       const raw = await apiRequest<RawBackendRecord>(`/api/grievances/${encodeURIComponent(referenceOrId)}`, {
         requiresAuth: true,
-        authRole: 'CITIZEN',
+        authRole,
       });
-      return normalizeGrievanceCase(raw);
+      const audits =
+        authRole === 'CITIZEN'
+          ? []
+          : await apiRequest<AuditEvent[]>(
+              `/api/audit-logs?entity_id=${encodeURIComponent(raw.grievance_id)}`,
+              { requiresAuth: true, authRole }
+            ).catch(() => [] as AuditEvent[]);
+      return normalizeGrievanceCase(raw, audits);
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
         return null;
@@ -640,16 +770,62 @@ export const grievanceService = {
     }
   },
 
-  async listGrievances(): Promise<GrievanceCase[]> {
+  async listCitizenScopedGrievances(): Promise<GrievanceCase[]> {
+    const refs = new Set<string>(getSavedCitizenReferences());
+    try {
+      const notifRows = await apiRequest<RawBackendRecord[]>('/api/notifications?limit=50', {
+        requiresAuth: true,
+        authRole: 'CITIZEN',
+      }).catch(() => [] as RawBackendRecord[]);
+      for (const n of notifRows) {
+        if (typeof n.public_reference === 'string' && n.public_reference.trim()) {
+          refs.add(n.public_reference.trim());
+        }
+      }
+      if (refs.size === 0) return [];
+      const fetched = await Promise.all(
+        Array.from(refs).map(async (ref) => {
+          try {
+            return await this.getGrievanceByReference(ref, 'CITIZEN');
+          } catch {
+            return null;
+          }
+        })
+      );
+      return fetched
+        .filter((item): item is GrievanceCase => item !== null)
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    } catch (error) {
+      if (shouldFallbackToPreview(error)) {
+        if (refs.size > 0) {
+          return previewCasesStore.filter((item) => refs.has(item.public_reference));
+        }
+        return previewCasesStore.slice(0, 2);
+      }
+      throw error;
+    }
+  },
+
+  async listGrievances(
+    params: { status?: string; department_id?: string; limit?: number; offset?: number } = {},
+    authRole?: ActorType
+  ): Promise<GrievanceCase[]> {
+    const effectiveRole = authRole ?? getEffectiveStaffRole(['OFFICER', 'SUPERVISOR', 'HUMAN_REVIEWER']);
+    const query = new URLSearchParams();
+    if (params.status) query.set('status', params.status);
+    if (params.department_id) query.set('department_id', params.department_id);
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    if (params.offset !== undefined) query.set('offset', String(params.offset));
+    const qs = query.toString() ? `?${query.toString()}` : '';
     try {
       const [rows, audits] = await Promise.all([
-        apiRequest<RawBackendRecord[]>('/api/grievances', {
+        apiRequest<RawBackendRecord[]>(`/api/grievances${qs}`, {
           requiresAuth: true,
-          authRole: 'OFFICER',
+          authRole: effectiveRole,
         }),
         apiRequest<AuditEvent[]>('/api/audit-logs', {
           requiresAuth: true,
-          authRole: 'OFFICER',
+          authRole: effectiveRole,
         }).catch(() => [] as AuditEvent[]),
       ]);
       return rows.map((row) => {
@@ -657,44 +833,76 @@ export const grievanceService = {
         return normalizeGrievanceCase(row, caseAudits);
       });
     } catch (error) {
-      if (isDemoPreviewEnabled()) return [...previewCasesStore];
+      if (shouldFallbackToPreview(error)) return [...previewCasesStore];
       throw error;
     }
+  },
+
+  async assignGrievance(
+    grievanceId: string,
+    departmentId: string,
+    assigneeId?: string | null,
+    reason?: string,
+    authRole?: ActorType
+  ): Promise<GrievanceCase> {
+    const effectiveRole = authRole ?? getEffectiveStaffRole(['OFFICER', 'SUPERVISOR']);
+    const raw = await apiRequest<RawBackendRecord>(`/api/grievances/${encodeURIComponent(grievanceId)}/assign`, {
+      method: 'PATCH',
+      requiresAuth: true,
+      authRole: effectiveRole,
+      body: JSON.stringify({
+        department_id: departmentId,
+        assignee_id: assigneeId ?? undefined,
+        reason:
+          reason && reason.trim().length >= 3
+            ? reason.trim()
+            : `Department assigned to ${departmentId} via Staff Portal.`,
+      }),
+    });
+    return normalizeGrievanceCase(raw);
   },
 
   async updateGrievanceStatus(
     grievanceId: string,
     newStatus: GrievanceStatus,
-    departmentId?: string
+    departmentId?: string,
+    currentDepartmentId?: string | null,
+    reason?: string,
+    authRole?: ActorType
   ): Promise<GrievanceCase> {
+    const effectiveRole = authRole ?? getEffectiveStaffRole(['OFFICER', 'SUPERVISOR', 'HUMAN_REVIEWER']);
+    const cleanReason =
+      reason && reason.trim().length >= 3
+        ? reason.trim()
+        : `Status transitioned to ${newStatus} via Staff Portal.`;
     try {
-      if (departmentId) {
+      if (departmentId && departmentId !== currentDepartmentId) {
         await apiRequest(`/api/grievances/${encodeURIComponent(grievanceId)}/assign`, {
           method: 'PATCH',
           requiresAuth: true,
-          authRole: 'OFFICER',
+          authRole: effectiveRole,
           body: JSON.stringify({
             department_id: departmentId,
-            reason: `Department assigned to ${departmentId} via Officer Workbench.`,
+            reason: `Department assigned to ${departmentId}: ${cleanReason}`,
           }),
         });
       }
       const raw = await apiRequest<RawBackendRecord>(`/api/grievances/${encodeURIComponent(grievanceId)}/status`, {
         method: 'PATCH',
         requiresAuth: true,
-        authRole: 'OFFICER',
+        authRole: effectiveRole,
         body: JSON.stringify({
           status: newStatus,
-          reason: `Status transitioned to ${newStatus} via Officer Workbench.`,
+          reason: cleanReason,
         }),
       });
       const audits = await apiRequest<AuditEvent[]>(
         `/api/audit-logs?entity_id=${encodeURIComponent(raw.grievance_id)}`,
-        { requiresAuth: true, authRole: 'OFFICER' }
+        { requiresAuth: true, authRole: effectiveRole }
       ).catch(() => [] as AuditEvent[]);
       return normalizeGrievanceCase(raw, audits);
     } catch (error) {
-      if (isDemoPreviewEnabled()) {
+      if (shouldFallbackToPreview(error)) {
         const target = previewCasesStore.find((c) => c.grievance_id === grievanceId);
         if (!target) throw new Error('Grievance not found in preview store.');
         const now = new Date().toISOString();
@@ -740,7 +948,7 @@ export const grievanceService = {
         authRole: 'SUPERVISOR',
       });
     } catch (error) {
-      if (isDemoPreviewEnabled()) return structuredClone(previewSupervisorStore);
+      if (shouldFallbackToPreview(error)) return structuredClone(previewSupervisorStore);
       throw error;
     }
   },
@@ -753,7 +961,7 @@ export const grievanceService = {
         authRole: 'SUPERVISOR',
       });
     } catch (error) {
-      if (isDemoPreviewEnabled()) {
+      if (shouldFallbackToPreview(error)) {
         const found = previewSupervisorStore.escalations.find((e) => e.escalation_id === escalationId);
         if (found) found.acknowledged = true;
         return;
@@ -762,16 +970,17 @@ export const grievanceService = {
     }
   },
 
-  async listHumanReviews(): Promise<HumanReviewTask[]> {
+  async listHumanReviews(authRole?: ActorType): Promise<HumanReviewTask[]> {
+    const effectiveRole = authRole ?? getEffectiveStaffRole(['HUMAN_REVIEWER', 'SUPERVISOR']);
     try {
       const [reviewRows, grievanceRows] = await Promise.all([
         apiRequest<RawBackendRecord[]>('/api/reviews', {
           requiresAuth: true,
-          authRole: 'HUMAN_REVIEWER',
+          authRole: effectiveRole,
         }),
         apiRequest<RawBackendRecord[]>('/api/grievances', {
           requiresAuth: true,
-          authRole: 'HUMAN_REVIEWER',
+          authRole: effectiveRole,
         }).catch(() => [] as RawBackendRecord[]),
       ]);
       const byId = new Map<string, GrievanceCase>(
@@ -780,9 +989,18 @@ export const grievanceService = {
           return [normalized.grievance_id, normalized];
         })
       );
-      return reviewRows.map((row) => normalizeHumanReviewTask(row, byId.get(String(row.grievance_id))));
+      return reviewRows.map((row) => {
+        const linked = byId.get(String(row.grievance_id));
+        const task = normalizeHumanReviewTask(row, linked);
+        return linked ? { ...task, linked_case: linked } : task;
+      });
     } catch (error) {
-      if (isDemoPreviewEnabled()) return [...previewReviewsStore];
+      if (shouldFallbackToPreview(error)) {
+        return previewReviewsStore.map((r) => ({
+          ...r,
+          linked_case: previewCasesStore.find((c) => c.grievance_id === r.grievance_id),
+        }));
+      }
       throw error;
     }
   },
@@ -790,8 +1008,10 @@ export const grievanceService = {
   async submitReviewDecision(
     reviewId: string,
     decision: 'APPROVED' | 'REASSIGNED' | 'INFO_REQUESTED',
-    notes: string
+    notes: string,
+    authRole?: ActorType
   ): Promise<HumanReviewTask> {
+    const effectiveRole = authRole ?? getEffectiveStaffRole(['HUMAN_REVIEWER', 'SUPERVISOR']);
     try {
       const reasonText =
         notes.trim().length >= 3
@@ -800,12 +1020,12 @@ export const grievanceService = {
       const raw = await apiRequest<RawBackendRecord>(`/api/reviews/${encodeURIComponent(reviewId)}/decision`, {
         method: 'POST',
         requiresAuth: true,
-        authRole: 'HUMAN_REVIEWER',
+        authRole: effectiveRole,
         body: JSON.stringify({ decision, reason: reasonText }),
       });
       return normalizeHumanReviewTask(raw);
     } catch (error) {
-      if (isDemoPreviewEnabled()) {
+      if (shouldFallbackToPreview(error)) {
         const task = previewReviewsStore.find((r) => r.review_id === reviewId);
         if (!task) throw new Error('Review task not found in preview store.');
         task.status = decision;
@@ -843,44 +1063,97 @@ export const grievanceService = {
     }
   },
 
-  async listNotifications(limit = 20): Promise<NotificationRecord[]> {
+  async listNotifications(
+    limit = 20,
+    authRole?: ActorType,
+    filters: { grievance_ref?: string; event_type?: string } = {}
+  ): Promise<NotificationRecord[]> {
+    const effectiveRole = authRole ?? getEffectiveStaffRole(['SUPERVISOR', 'OFFICER', 'HUMAN_REVIEWER']);
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (filters.grievance_ref) query.set('grievance_ref', filters.grievance_ref);
+    if (filters.event_type) query.set('event_type', filters.event_type);
+    const path = `/api/notifications?${query.toString()}`;
+    const mapRows = (rows: RawBackendRecord[]): NotificationRecord[] =>
+      rows.map((n) => ({
+        notification_id: String(n.notification_id ?? ''),
+        grievance_id: String(n.grievance_id ?? ''),
+        channel: String(n.channel ?? 'SIMULATED_PORTAL_SINK'),
+        payload_redacted: String(n.payload_redacted ?? ''),
+        simulated_status: String(n.simulated_status ?? 'SIMULATED_DELIVERED'),
+        is_simulated: true,
+        created_at: String(n.created_at ?? new Date().toISOString()),
+        event_type: typeof n.event_type === 'string' ? n.event_type : undefined,
+        recipient_role: typeof n.recipient_role === 'string' ? n.recipient_role : undefined,
+        public_reference: typeof n.public_reference === 'string' ? n.public_reference : undefined,
+      }));
     if (isDemoPreviewEnabled()) {
-      const connected = await apiRequest<RawBackendRecord[]>(
-        `/api/notifications?limit=${limit}`,
-        { requiresAuth: true, authRole: 'SUPERVISOR' }
-      ).catch(() => null);
-      if (connected) {
-        return connected.map((n) => ({
-          notification_id: String(n.notification_id ?? ''),
-          grievance_id: String(n.grievance_id ?? ''),
-          channel: String(n.channel ?? 'SIMULATED_PORTAL_SINK'),
-          payload_redacted: String(n.payload_redacted ?? ''),
-          simulated_status: String(n.simulated_status ?? 'SIMULATED_DELIVERED'),
-          is_simulated: true,
-          created_at: String(n.created_at ?? new Date().toISOString()),
-          event_type: typeof n.event_type === 'string' ? n.event_type : undefined,
-          recipient_role: typeof n.recipient_role === 'string' ? n.recipient_role : undefined,
-          public_reference: typeof n.public_reference === 'string' ? n.public_reference : undefined,
-        }));
-      }
+      const connected = await apiRequest<RawBackendRecord[]>(path, {
+        requiresAuth: true,
+        authRole: effectiveRole,
+      }).catch(() => null);
+      if (connected) return mapRows(connected);
       return previewCasesStore.flatMap((c) => c.notifications).slice(0, limit);
     }
-    const rows = await apiRequest<RawBackendRecord[]>(`/api/notifications?limit=${limit}`, {
+    const rows = await apiRequest<RawBackendRecord[]>(path, {
       requiresAuth: true,
-      authRole: 'SUPERVISOR',
+      authRole: effectiveRole,
     });
-    return rows.map((n) => ({
-      notification_id: String(n.notification_id ?? ''),
-      grievance_id: String(n.grievance_id ?? ''),
-      channel: String(n.channel ?? 'SIMULATED_PORTAL_SINK'),
-      payload_redacted: String(n.payload_redacted ?? ''),
-      simulated_status: String(n.simulated_status ?? 'SIMULATED_DELIVERED'),
-      is_simulated: true,
-      created_at: String(n.created_at ?? new Date().toISOString()),
-      event_type: typeof n.event_type === 'string' ? n.event_type : undefined,
-      recipient_role: typeof n.recipient_role === 'string' ? n.recipient_role : undefined,
-      public_reference: typeof n.public_reference === 'string' ? n.public_reference : undefined,
-    }));
+    return mapRows(rows);
+  },
+
+  async getIncidentById(incidentId: string, authRole?: ActorType): Promise<IncidentDetail> {
+    const effectiveRole = authRole ?? getEffectiveStaffRole(['OFFICER', 'SUPERVISOR', 'HUMAN_REVIEWER']);
+    return apiRequest<IncidentDetail>(`/api/incidents/${encodeURIComponent(incidentId)}`, {
+      requiresAuth: true,
+      authRole: effectiveRole,
+    });
+  },
+
+  async listAuditLogs(
+    params: { entity_id?: string; actor_type?: string; limit?: number; offset?: number } = {},
+    authRole?: ActorType
+  ): Promise<AuditEvent[]> {
+    const effectiveRole = authRole ?? getEffectiveStaffRole(['SUPERVISOR', 'HUMAN_REVIEWER', 'OFFICER']);
+    const query = new URLSearchParams();
+    if (params.entity_id) query.set('entity_id', params.entity_id);
+    if (params.actor_type) query.set('actor_type', params.actor_type);
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    if (params.offset !== undefined) query.set('offset', String(params.offset));
+    const qs = query.toString() ? `?${query.toString()}` : '';
+    try {
+      return await apiRequest<AuditEvent[]>(`/api/audit-logs${qs}`, {
+        requiresAuth: true,
+        authRole: effectiveRole,
+      });
+    } catch (error) {
+      if (shouldFallbackToPreview(error)) {
+        return previewCasesStore.flatMap((c) => c.audit_events).slice(0, params.limit ?? 50);
+      }
+      throw error;
+    }
+  },
+
+  async getReadinessStatus(strict = false): Promise<SystemReadinessResponse> {
+    try {
+      return await apiRequest<SystemReadinessResponse>(`/api/health/ready?strict=${strict ? 'true' : 'false'}`);
+    } catch (error) {
+      if (shouldFallbackToPreview(error)) {
+        return {
+          status: 'not_ready',
+          auth_mode: 'unknown',
+          timestamp: new Date().toISOString(),
+          checks: {
+            database: { status: 'unavailable', dialect: 'offline-preview', postgres_configured: false },
+            master_data: { status: 'unavailable', categories_count: 0, departments_count: 0 },
+            checkpointer: { status: 'unavailable', persistent_postgres: false },
+            sla_model: { status: 'unavailable', path_configured: false },
+            rag_vector_store: { status: 'unavailable', indexed_vectors: 0 },
+            sla_scheduler: { enabled: false, runs: 0, errors: 0 },
+          },
+        };
+      }
+      throw error;
+    }
   },
 
   async triggerSlaSweep(): Promise<SlaSweepSummary> {
@@ -888,6 +1161,30 @@ export const grievanceService = {
       method: 'POST',
       requiresAuth: true,
       authRole: 'SUPERVISOR',
+    });
+  },
+
+  async registerCitizenAccount(payload: {
+    full_name: string;
+    email: string;
+    mobile_number: string;
+    password: string;
+    preferred_language: SupportedLanguage;
+    privacy_consent: boolean;
+  }): Promise<{ message: string }> {
+    return apiRequest<{ message: string }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async requestPasswordReset(payload: {
+    email: string;
+    role_hint: string;
+  }): Promise<{ message: string }> {
+    return apiRequest<{ message: string }>('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 };

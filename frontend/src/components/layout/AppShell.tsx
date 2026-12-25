@@ -26,7 +26,8 @@ import {
 } from '../../services/apiClient';
 import type { BackendAuthMode, StaffRole, SupportedLanguage } from '../../types/grievance';
 import { StaffLoginModal } from '../auth/StaffLoginModal';
-import { ChessEmblem, DemoNoticeBanner } from '../common/StatusBadges';
+import { MastermindLogo } from '../common/BrandLogo';
+import { DemoNoticeBanner } from '../common/StatusBadges';
 import { CelestialSkyOverlay, DiamondStar } from '../common/CelestialDecor';
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -97,10 +98,10 @@ export function AppShell({ children }: { children: ReactNode }) {
       <header className="sticky top-0 z-30 border-b border-[#818CF8]/25 bg-[#F5F3FF]/90 backdrop-blur-md dark:border-[#A78BFA]/20 dark:bg-[#0B1026]/90">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3 sm:px-6 lg:px-8">
           <div className="group flex items-center gap-3.5">
-            <ChessEmblem className="h-10 w-10 shrink-0 shadow-sm transition-transform duration-200 group-hover:scale-105" />
+            <MastermindLogo className="h-11 w-11 shrink-0 transition-transform duration-200 group-hover:scale-105" />
             <div>
               <div className="flex items-center gap-2.5">
-                <span className="text-base font-bold tracking-tight text-[#0B1026] sm:text-lg dark:text-[#F5F3FF]">
+                <span className="mm-brand-gradient font-['Plus_Jakarta_Sans','Noto_Sans_Devanagari',Inter,sans-serif] text-lg font-extrabold tracking-tight sm:text-xl">
                   {t.brand.name}
                 </span>
                 <span className="hidden items-center gap-1 rounded-full border border-[#818CF8]/40 bg-[#171B3D]/5 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-widest text-[#171B3D] sm:inline-flex dark:border-[#A78BFA]/40 dark:bg-[#171B3D] dark:text-[#A78BFA]">
@@ -302,9 +303,9 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <footer className="relative z-10 border-t border-[#818CF8]/25 bg-[#F5F3FF]/90 py-4 text-xs text-[#171B3D]/75 dark:border-[#A78BFA]/15 dark:bg-[#0B1026]/92 dark:text-[#D8DCEB]/75">
         <div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-2 px-4 sm:flex-row sm:items-center sm:px-6 lg:px-8">
-          <div className="flex items-center gap-2">
-            <ChessEmblem className="h-5 w-5" />
-            <span className="font-medium">
+          <div className="flex items-center gap-2.5">
+            <MastermindLogo className="h-6 w-6 shrink-0" />
+            <span className="font-semibold">
               {t.brand.name} · {t.brand.subtitle}
             </span>
             <DiamondStar className="h-2.5 w-2.5 text-[#818CF8]/75 dark:text-[#A78BFA]/75" />

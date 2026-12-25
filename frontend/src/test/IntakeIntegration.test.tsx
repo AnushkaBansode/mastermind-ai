@@ -286,6 +286,17 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
     renderAt('/');
+    fireEvent.click(screen.getByRole('button', { name: /^continue as citizen$/i }));
+    await waitFor(
+      () => {
+        expect(screen.getByRole('link', { name: /register grievance/i })).toBeInTheDocument();
+      },
+      { timeout: 3000 }
+    );
+    fireEvent.click(screen.getByRole('link', { name: /register grievance/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText(/describe your grievance/i)).toBeInTheDocument();
+    });
 
     fireEvent.change(screen.getByLabelText(/describe your grievance/i), {
       target: { value: 'आमच्या road वर potholes आहेत.' },
@@ -313,7 +324,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
       target: { value: 'Confirmed: Severe potholes at Ward 4, Market Road.' },
     });
 
-    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('checkbox', { name: /i have reviewed the structured complaint details/i }));
     fireEvent.click(screen.getByRole('button', { name: /confirm & submit grievance/i }));
 
     await waitFor(() => {
@@ -409,8 +420,12 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     });
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
+    window.sessionStorage.setItem(
+      'mastermind_citizen_auth',
+      JSON.stringify({ actorId: 'cit-rest-1', sessionId: 'sess-rest-1', accessToken: 'cit-jwt' })
+    );
 
-    const firstView = renderAt('/');
+    const firstView = renderAt('/citizen/register-grievance');
     await waitFor(() => {
       expect(screen.getByText(/restored your active intake draft session/i)).toBeInTheDocument();
     });
@@ -430,7 +445,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     // Session expired 410 recovery path
     restoreMode = 'expired';
     window.sessionStorage.setItem('mastermind_active_intake_request_id', 'req-restore-99');
-    renderAt('/');
+    renderAt('/citizen/register-grievance');
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/session expired/i);
     });
@@ -595,6 +610,11 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
+    window.sessionStorage.setItem('mastermind_role_auth_OFFICER', 'jwt-OFFICER');
+    window.sessionStorage.setItem(
+      'mastermind_role_meta_OFFICER',
+      JSON.stringify({ role: 'OFFICER', actorId: 'test-actor' })
+    );
     const officerView = renderAt('/officer');
     await waitFor(() => {
       expect(screen.getAllByText('GRV-2026-DB001').length).toBeGreaterThanOrEqual(2);
@@ -603,6 +623,12 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     expect(screen.queryByText(/frontend preview mode active/i)).not.toBeInTheDocument();
     officerView.unmount();
 
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem('mastermind_role_auth_SUPERVISOR', 'jwt-SUPERVISOR');
+    window.sessionStorage.setItem(
+      'mastermind_role_meta_SUPERVISOR',
+      JSON.stringify({ role: 'SUPERVISOR', actorId: 'sup-actor' })
+    );
     renderAt('/supervisor');
     await waitFor(() => {
       expect(screen.getAllByText('Public Works Department').length).toBeGreaterThanOrEqual(1);
@@ -823,6 +849,11 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
+    // 1. Citizen tracking view shows safe explanations, precedents, and duplicates while hiding internal AI traces
+    window.sessionStorage.setItem(
+      'mastermind_citizen_auth',
+      JSON.stringify({ actorId: 'cit-l4', sessionId: 'sess-l4', accessToken: 'jwt-CITIZEN' })
+    );
     const trackView = renderAt('/track/GRV-2026-L4TEST');
     await waitFor(() => {
       expect(screen.getByText('HIST-WATER-42')).toBeInTheDocument();
@@ -833,13 +864,33 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     expect(screen.getAllByText('INC-2026-WATER01').length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText('GRV-2026-WATER01')).toBeInTheDocument();
     expect(screen.getByText('Score: 91%')).toBeInTheDocument();
-    expect(screen.getByText('RAG Case Memory Agent')).toBeInTheDocument();
-    expect(screen.getByText('Duplicate Detection Agent')).toBeInTheDocument();
-    expect(screen.getByText('SLA Prediction Agent')).toBeInTheDocument();
-    expect(screen.getByText('Validated Action Agent')).toBeInTheDocument();
+    expect(screen.queryByText('RAG Case Memory Agent')).not.toBeInTheDocument();
     expect(screen.queryByText(/frontend preview mode active/i)).not.toBeInTheDocument();
     trackView.unmount();
 
+    // 2. Officer detail view renders full internal LangGraph trace
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem('mastermind_role_auth_OFFICER', 'jwt-OFFICER');
+    window.sessionStorage.setItem(
+      'mastermind_role_meta_OFFICER',
+      JSON.stringify({ role: 'OFFICER', actorId: 'off-l4' })
+    );
+    const officerDetailView = renderAt('/officer/grievance-details/GRV-2026-L4TEST');
+    await waitFor(() => {
+      expect(screen.getByText('RAG Case Memory Agent')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Duplicate Detection Agent')).toBeInTheDocument();
+    expect(screen.getByText('SLA Prediction Agent')).toBeInTheDocument();
+    expect(screen.getByText('Validated Action Agent')).toBeInTheDocument();
+    officerDetailView.unmount();
+
+    // 3. Human Reviewer portal displays safeguard locks
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem('mastermind_role_auth_HUMAN_REVIEWER', 'jwt-HUMAN_REVIEWER');
+    window.sessionStorage.setItem(
+      'mastermind_role_meta_HUMAN_REVIEWER',
+      JSON.stringify({ role: 'HUMAN_REVIEWER', actorId: 'rev-l4' })
+    );
     renderAt('/reviewer');
     await waitFor(() => {
       expect(screen.getByText('GRV-2026-SENS01')).toBeInTheDocument();
@@ -945,20 +996,23 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
+    // In production mode, unauthenticated visit to /officer redirects to Nanded Landing Login Page
     renderAt('/officer');
 
-    // In production mode, StaffLoginModal opens automatically instead of calling /api/auth/token blindly
     await waitFor(() => {
-      expect(screen.getByRole('dialog')).toBeInTheDocument();
+      expect(screen.getByLabelText(/select portal role/i)).toBeInTheDocument();
     });
 
-    fireEvent.change(screen.getByLabelText(/staff username/i), {
+    fireEvent.change(screen.getByLabelText(/select portal role/i), {
+      target: { value: 'DEPARTMENT_OFFICER' },
+    });
+    fireEvent.change(screen.getByLabelText(/email address \/ staff actor id/i), {
       target: { value: 'officer_nanded' },
     });
-    fireEvent.change(screen.getByLabelText(/password \/ passcode/i), {
+    fireEvent.change(screen.getByLabelText(/^password$/i), {
       target: { value: 'ProdSecret!123' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /verify & sign in/i }));
+    fireEvent.click(screen.getByRole('button', { name: /sign in to portal/i }));
 
     await waitFor(() => {
       expect(screen.getAllByText('GRV-2026-PROD01').length).toBeGreaterThanOrEqual(1);
@@ -1107,7 +1161,11 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const intakeView = renderAt('/');
+    window.sessionStorage.setItem(
+      'mastermind_citizen_auth',
+      JSON.stringify({ actorId: 'cit-v1', sessionId: 'sess-v1', accessToken: 'cit-voice-jwt' })
+    );
+    const intakeView = renderAt('/citizen/register-grievance');
     fireEvent.click(screen.getByRole('tab', { name: /voice input/i }));
     const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
     const audioFile = new File(['WEBM'], 'marathi-voice.webm', { type: 'audio/webm' });
@@ -1121,6 +1179,12 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     expect(screen.getByText(/Ready for confirmation\./i)).toBeInTheDocument();
     intakeView.unmount();
 
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem('mastermind_role_auth_SUPERVISOR', 'jwt-SUPERVISOR');
+    window.sessionStorage.setItem(
+      'mastermind_role_meta_SUPERVISOR',
+      JSON.stringify({ role: 'SUPERVISOR', actorId: 'sup-v1' })
+    );
     renderAt('/supervisor');
     await waitFor(() => {
       expect(screen.getByText('SLA_ESCALATED')).toBeInTheDocument();

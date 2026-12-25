@@ -187,6 +187,7 @@ def test_n_plus_one_batch_optimization_caching_and_pagination(tmp_path: Path):
 
     app_settings = Settings(
         app_env="development",
+        database_url="",
         auth_secret_key="stage53-secret-" + secrets.token_hex(8),
         chroma_persist_directory=str(chroma_dir),
         sla_model_path=str(model_path),
@@ -276,6 +277,7 @@ def test_readiness_probe_states_and_failure_isolation(tmp_path: Path):
     secret_val = "super-secret-stage53-token-never-expose"
     app_settings = Settings(
         app_env="development",
+        database_url="",
         auth_secret_key=secret_val,
         checkpoint_encryption_key=base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii"),
         chroma_persist_directory=str(chroma_dir),
@@ -309,6 +311,7 @@ def test_readiness_probe_states_and_failure_isolation(tmp_path: Path):
         # 2. Missing ML/RAG artifacts degrade gracefully in non-strict mode, fail 503 in strict mode
         degraded_settings = Settings(
             app_env="development",
+            database_url="",
             auth_secret_key=secret_val,
             chroma_persist_directory=str(tmp_path / "missing_chroma"),
             sla_model_path=str(tmp_path / "missing_model.joblib"),

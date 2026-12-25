@@ -119,7 +119,9 @@ def test_production_auth_endpoints_staff_login_rbac_and_citizen_session(tmp_path
         auth_rate_limit_requests=30,
         intake_rate_limit_requests=30,
     )
-    app = create_application(Settings(app_env="development", auth_secret_key=prod_settings.auth_secret_key))
+    app = create_application(
+        Settings(app_env="development", database_url="", auth_secret_key=prod_settings.auth_secret_key)
+    )
 
     def override_get_db():
         db = TestingSession()
@@ -215,9 +217,15 @@ def test_production_auth_endpoints_staff_login_rbac_and_citizen_session(tmp_path
         assert no_creds.status_code == 503
 
 
-def test_rate_limiting_request_id_propagation_and_sanitized_exception_responses():
+def test_rate_limiting_request_id_propagation_and_sanitized_exception_responses(tmp_path: Path):
+    db_file = tmp_path / "stage51_ratelimit.db"
+    engine = build_engine(database_url=f"sqlite:///{db_file.as_posix()}")
+    Base.metadata.create_all(bind=engine)
+    TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+
     tight_settings = Settings(
         app_env="development",
+        database_url="",
         auth_secret_key="rate-limit-test-secret",
         rate_limit_enabled=True,
         auth_rate_limit_requests=2,
@@ -226,6 +234,15 @@ def test_rate_limiting_request_id_propagation_and_sanitized_exception_responses(
         intake_rate_limit_window_seconds=60,
     )
     app = create_application(tight_settings)
+
+    def override_get_db():
+        db = TestingSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
 
     @app.get("/api/test-unhandled-secret-crash")
     def _crash_route():

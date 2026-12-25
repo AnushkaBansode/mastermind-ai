@@ -1,13 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { AlertCircle, Bell, History, Search } from 'lucide-react';
+import { AlertCircle, Bell, History, Lock, Search } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { getLastPublicReference, isDemoPreviewEnabled } from '../services/apiClient';
 import { grievanceService } from '../services/grievanceService';
 import type { GrievanceCase } from '../types/grievance';
 import { SensitiveLockBadge, StatusChip } from '../components/common/StatusBadges';
 import {
-  AgentPipelineView,
   DuplicateClusterCard,
   ExplainabilityPanel,
   PrecedentEvidenceList,
@@ -19,6 +18,7 @@ import {
   HeroConstellationCorner,
   SectionSparkleDivider,
 } from '../components/common/CelestialDecor';
+import { Breadcrumbs, UnavailableBanner } from '../components/ui';
 
 const PREVIEW_REFERENCES = ['GRV-PREVIEW-001', 'GRV-PREVIEW-002', 'GRV-PREVIEW-003'];
 
@@ -64,11 +64,17 @@ export function CitizenTrackingPage() {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!query.trim()) return;
-    navigate(`/track/${encodeURIComponent(query.trim())}`);
+    navigate(`/citizen/track-grievance/${encodeURIComponent(query.trim())}`);
   };
 
   return (
     <div className="space-y-6">
+      <Breadcrumbs
+        items={[
+          { label: t.portals.citizen.name, to: '/citizen/dashboard' },
+          { label: t.portals.citizen.nav.track },
+        ]}
+      />
       <section className="midnights-hero chess-grid-subtle group relative overflow-hidden rounded-2xl p-6">
         <HeroConstellationCorner />
         <div className="relative z-10">
@@ -279,9 +285,13 @@ export function CitizenTrackingPage() {
               candidates={grievance.duplicate_candidates}
             />
           ) : null}
-          <AgentPipelineView
-            steps={grievance.workflow_trace}
-            langsmithUrl={grievance.langsmith_trace_url}
+          <div className="midnights-subcard flex items-start gap-2.5 rounded-2xl border border-emerald-400/35 p-4 text-xs text-slate-700 dark:text-[#D8DCEB]">
+            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-300" />
+            <span>{t.portalHeroes.citizenPrivacyNote}</span>
+          </div>
+          <UnavailableBanner
+            title={t.citizenPortal.feedbackTitle}
+            detail={t.citizenPortal.feedbackUnavailable}
           />
         </div>
       ) : null}

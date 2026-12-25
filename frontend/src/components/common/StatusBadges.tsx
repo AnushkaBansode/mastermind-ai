@@ -4,56 +4,6 @@ import { useLanguage } from '../../context/LanguageContext';
 import { checkBackendHealth, isDemoPreviewEnabled } from '../../services/apiClient';
 import type { GrievanceStatus, RiskBand } from '../../types/grievance';
 
-export function ChessEmblem({ className = 'h-9 w-9' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 40 40"
-      fill="none"
-      aria-hidden="true"
-      className={className}
-    >
-      <defs>
-        <linearGradient id="mm-crest-bg" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#171B3D" />
-          <stop offset="100%" stopColor="#0B1026" />
-        </linearGradient>
-        <linearGradient id="mm-knight-stroke" x1="12" y1="9" x2="28" y2="31" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#F5F3FF" />
-          <stop offset="65%" stopColor="#D8DCEB" />
-          <stop offset="100%" stopColor="#A78BFA" />
-        </linearGradient>
-      </defs>
-      <rect
-        x="2"
-        y="2"
-        width="36"
-        height="36"
-        rx="10"
-        fill="url(#mm-crest-bg)"
-        stroke="#A78BFA"
-        strokeOpacity="0.45"
-        strokeWidth="1.25"
-      />
-      {/* Chess knight silhouette */}
-      <path
-        d="M12.5 30.5H27.5M14 27.2H26L24.5 21.3C25.8 19.6 26.6 17.3 26.5 14.9C26.4 11.9 24.3 9.7 21.3 9.2L19.8 7.5L17.8 9.5C15.1 10.2 13.1 12.5 12.6 15.2L16.7 15.8L14.8 19.1L17.1 20.1L14 27.2Z"
-        stroke="url(#mm-knight-stroke)"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle cx="21.2" cy="13" r="1.1" fill="#A78BFA" />
-      {/* Subtle constellation guide dots + four-point celestial star */}
-      <circle cx="9.2" cy="10.5" r="0.9" fill="#D8DCEB" fillOpacity="0.65" />
-      <circle cx="11.8" cy="7.8" r="0.7" fill="#818CF8" fillOpacity="0.8" />
-      <path
-        d="M30.5 7.5L31.1 9.4L33 10L31.1 10.6L30.5 12.5L29.9 10.6L28 10L29.9 9.4L30.5 7.5Z"
-        fill="#A78BFA"
-      />
-    </svg>
-  );
-}
-
 const STATUS_STYLES: Record<GrievanceStatus, string> = {
   DRAFT:
     'bg-[#D8DCEB]/60 text-[#171B3D] border-[#818CF8]/30 dark:bg-[#171B3D] dark:text-[#D8DCEB] dark:border-[#A78BFA]/25',
@@ -109,6 +59,41 @@ export function RiskBadge({ band }: { band: RiskBand }) {
   );
 }
 
+export function SlaStateBadge({
+  remainingHours,
+  riskBand,
+}: {
+  remainingHours: number | null;
+  riskBand: RiskBand;
+}) {
+  const isOverdue = remainingHours !== null && remainingHours < 0;
+  const isApproaching =
+    !isOverdue &&
+    ((remainingHours !== null && remainingHours <= 24) ||
+      riskBand === 'HIGH' ||
+      riskBand === 'CRITICAL');
+
+  if (isOverdue) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/70 bg-rose-100 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-rose-900 dark:border-rose-400/55 dark:bg-rose-950/75 dark:text-rose-200">
+        OVERDUE ({Math.abs(remainingHours!).toFixed(1)}h)
+      </span>
+    );
+  }
+  if (isApproaching) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/70 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-amber-900 dark:border-amber-400/45 dark:bg-amber-950/60 dark:text-amber-200">
+        APPROACHING DEADLINE
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/70 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-emerald-900 dark:border-emerald-400/45 dark:bg-emerald-950/55 dark:text-emerald-200">
+      WITHIN SLA
+    </span>
+  );
+}
+
 export function ConfidenceBadge({ confidence }: { confidence: number }) {
   const { t } = useLanguage();
   const pct = Math.round(confidence * 100);
@@ -129,7 +114,7 @@ export function AiRecommendationTag() {
   );
 }
 
-export function SensitiveLockBadge({ label }: { label: string }) {
+export function SensitiveLockBadge({ label = 'Sensitive' }: { label?: string }) {
   return (
     <span className="inline-flex items-center gap-1.5 rounded-md border border-rose-400/70 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-900 dark:border-rose-500/50 dark:bg-rose-950/65 dark:text-rose-200">
       <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />

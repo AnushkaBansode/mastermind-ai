@@ -1,10 +1,11 @@
 import { AlertOctagon, Clock } from 'lucide-react';
 import { useLanguage } from '../../context/LanguageContext';
 import type { SlaPrediction } from '../../types/grievance';
-import { RiskBadge } from '../common/StatusBadges';
+import { RiskBadge, SlaStateBadge } from '../common/StatusBadges';
 
 export function SlaRiskCard({ prediction }: { prediction: SlaPrediction }) {
   const { t } = useLanguage();
+  const isOverdue = prediction.remaining_hours !== null && prediction.remaining_hours < 0;
 
   const remainingLabel =
     prediction.remaining_hours === null
@@ -22,17 +23,30 @@ export function SlaRiskCard({ prediction }: { prediction: SlaPrediction }) {
             SLA & Pre-Deadline Risk
           </h3>
         </div>
-        <RiskBadge band={prediction.risk_band} />
+        <div className="flex flex-wrap items-center gap-2">
+          <SlaStateBadge
+            remainingHours={prediction.remaining_hours}
+            riskBand={prediction.risk_band}
+          />
+          <RiskBadge band={prediction.risk_band} />
+        </div>
       </div>
 
-      {prediction.escalation_triggered ? (
+      {(prediction.escalation_triggered || isOverdue) ? (
         <div
           role="alert"
           className="mb-3 flex items-start gap-2.5 rounded-xl border border-rose-400/70 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 dark:border-rose-500/50 dark:bg-rose-950/60 dark:text-rose-200"
         >
           <AlertOctagon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <div>
-            <p className="font-semibold">Proactive Pre-Deadline Escalation Active</p>
+            <p className="font-semibold">
+              {isOverdue
+                ? 'SLA Overdue — Deadline Breached'
+                : 'Proactive Pre-Deadline Escalation Active'}
+            </p>
+            {isOverdue && prediction.escalation_triggered ? (
+              <p className="sr-only">Proactive Pre-Deadline Escalation Active</p>
+            ) : null}
             <p className="mt-0.5">{prediction.recommended_action}</p>
           </div>
         </div>

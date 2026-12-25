@@ -2,7 +2,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { KeyRound, Lock, X } from 'lucide-react';
 import { useLanguage } from '../../context/LanguageContext';
 import { loginStaffAccount } from '../../services/apiClient';
-import type { StaffRole } from '../../types/grievance';
+import { grievanceService } from '../../services/grievanceService';
+import type { DepartmentRecord, StaffRole } from '../../types/grievance';
 
 interface StaffLoginModalProps {
   isOpen: boolean;
@@ -19,6 +20,8 @@ export function StaffLoginModal({
 }: StaffLoginModalProps) {
   const { t } = useLanguage();
   const [role, setRole] = useState<StaffRole>(defaultRole);
+  const [departmentId, setDepartmentId] = useState('');
+  const [departments, setDepartments] = useState<DepartmentRecord[]>([]);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -28,6 +31,14 @@ export function StaffLoginModal({
     setRole(defaultRole);
     setErrorMessage(null);
   }, [defaultRole, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || departments.length > 0) return;
+    void grievanceService
+      .listDepartments()
+      .then((rows) => setDepartments(rows))
+      .catch(() => undefined);
+  }, [isOpen, departments.length]);
 
   if (!isOpen) return null;
 
@@ -44,6 +55,7 @@ export function StaffLoginModal({
         role,
         username: username.trim(),
         password,
+        departmentId: role === 'OFFICER' && departmentId ? departmentId : null,
       });
       setPassword('');
       onSuccess?.();
@@ -115,6 +127,30 @@ export function StaffLoginModal({
               <option value="HUMAN_REVIEWER">{t.auth.roleLabels.HUMAN_REVIEWER}</option>
             </select>
           </div>
+
+          {role === 'OFFICER' && (
+            <div>
+              <label
+                htmlFor="staff-login-department"
+                className="mb-1 block text-xs font-semibold text-[#171B3D] dark:text-[#D8DCEB]"
+              >
+                {t.auth.departmentLabel}
+              </label>
+              <select
+                id="staff-login-department"
+                value={departmentId}
+                onChange={(e) => setDepartmentId(e.target.value)}
+                className="w-full rounded-xl border border-[#818CF8]/35 bg-white px-3.5 py-2 text-xs font-medium text-[#0B1026] focus:border-[#A78BFA] focus:outline-none dark:border-[#A78BFA]/30 dark:bg-[#0B1026]/90 dark:text-[#F5F3FF]"
+              >
+                <option value="">{t.auth.departmentOptional}</option>
+                {departments.map((dept) => (
+                  <option key={dept.department_id} value={dept.department_id}>
+                    {dept.department_id} — {dept.department_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div>
             <label

@@ -7,6 +7,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings
 from app.core.security import ActorContext
 from app.db.models import (
     CaseLink,
@@ -32,12 +33,33 @@ ALLOWED_STATUS_TRANSITIONS: dict[str, set[str]] = {
     "ASSIGNED": {"IN_PROGRESS", "WAITING_FOR_CITIZEN", "HUMAN_REVIEW", "RESOLVED"},
     "IN_PROGRESS": {"WAITING_FOR_CITIZEN", "HUMAN_REVIEW", "RESOLVED"},
     "WAITING_FOR_CITIZEN": {"IN_PROGRESS", "HUMAN_REVIEW", "RESOLVED"},
-    "HUMAN_REVIEW": {"IN_PROGRESS", "ASSIGNED", "WAITING_FOR_CITIZEN", "RESOLVED"},
+    "HUMAN_REVIEW": {"IN_PROGRESS", "ASSIGNED", "WAITING_FOR_CITIZEN"},
     "RESOLVED": {"CLOSED", "IN_PROGRESS"},
     "CLOSED": set(),
 }
 
 SENSITIVE_BLOCKED_STATUSES = {"RESOLVED", "CLOSED"}
+
+
+def enforce_officer_department_scope(
+    actor: ActorContext,
+    grievance: Grievance,
+    *,
+    active_settings: Settings | None = None,
+) -> None:
+    """Enforce department-level authorization for OFFICER actors."""
+    if actor.actor_type != "OFFICER":
+        return
+    if active_settings is not None and active_settings.is_production() and not actor.department_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="OFFICER_DEPARTMENT_SCOPE_REQUIRED: Officer account lacks an authorized department assignment.",
+        )
+    if actor.department_id and grievance.department_id != actor.department_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="CROSS_DEPARTMENT_ACCESS_FORBIDDEN: Officers may only access grievances assigned to their department.",
+        )
 
 
 def _generate_public_reference(db: Session) -> str:
@@ -224,8 +246,15 @@ def assign_grievance_department(
     agent_name: str | None = None,
     model_version: str | None = None,
     confidence: float | None = None,
+    active_settings: Settings | None = None,
 ) -> Grievance:
     grievance = get_grievance_by_id_or_ref(db, id_or_ref)
+    enforce_officer_department_scope(actor, grievance, active_settings=active_settings)
+    if actor.actor_type == "OFFICER" and actor.department_id and department_id != actor.department_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="CROSS_DEPARTMENT_REASSIGN_FORBIDDEN: Officers cannot reassign grievances outside their department.",
+        )
     dept = db.get(Department, department_id)
     if dept is None:
         raise HTTPException(
@@ -269,25 +298,53 @@ def update_grievance_status(
     agent_name: str | None = None,
     model_version: str | None = None,
     confidence: float | None = None,
+    active_settings: Settings | None = None,
 ) -> Grievance:
-    """Enforce state machine and hard-block AI_SYSTEM from auto-closing sensitive cases."""
+    """Enforce state machine, department isolation, and mandatory human-review rules."""
     grievance = get_grievance_by_id_or_ref(db, id_or_ref)
+    enforce_officer_department_scope(actor, grievance, active_settings=active_settings)
     category = db.get(CategoryMaster, grievance.category_id) if grievance.category_id else None
     is_restricted = grievance.sensitive or (category is not None and (category.sensitive or not category.auto_resolution_allowed))
+    requires_human_review = (
+        is_restricted
+        or grievance.status == "HUMAN_REVIEW"
+        or grievance.policy_decision == "HUMAN_REVIEW"
+    )
+    pending_review = db.scalar(
+        select(HumanReview.review_id).where(
+            HumanReview.grievance_id == grievance.grievance_id,
+            HumanReview.decision == "PENDING",
+        )
+    )
+    approved_review = db.scalar(
+        select(HumanReview.review_id).where(
+            HumanReview.grievance_id == grievance.grievance_id,
+            HumanReview.decision.in_(("APPROVED", "REASSIGNED")),
+        )
+    )
 
-    # Hard backend invariant: AI_SYSTEM can NEVER resolve or close a sensitive grievance
-    if actor.actor_type == "AI_SYSTEM" and is_restricted and new_status in SENSITIVE_BLOCKED_STATUSES:
+    # Hard backend invariant: AI_SYSTEM and ordinary OFFICER can NEVER resolve/close sensitive or awaiting-review cases
+    if (
+        actor.actor_type in {"AI_SYSTEM", "OFFICER"}
+        and (is_restricted or grievance.status == "HUMAN_REVIEW" or pending_review is not None)
+        and new_status in SENSITIVE_BLOCKED_STATUSES
+    ):
+        action_name = (
+            "ATTEMPT_AUTO_CLOSE_SENSITIVE"
+            if actor.actor_type == "AI_SYSTEM"
+            else "ATTEMPT_UNAUTHORIZED_CLOSE_PROTECTED"
+        )
         write_audit_event(
             db,
             actor_type=actor.actor_type,
             actor_id=actor.actor_id,
             agent_name=agent_name,
             model_version=model_version,
-            action="ATTEMPT_AUTO_CLOSE_SENSITIVE",
+            action=action_name,
             entity_type="grievance",
             entity_id=grievance.grievance_id,
             confidence=confidence,
-            reasoning_summary=f"Blocked AI_SYSTEM attempt to transition sensitive grievance to {new_status}.",
+            reasoning_summary=f"Blocked {actor.actor_type} attempt to transition protected/human-review grievance to {new_status}.",
             policy_rule="BR-03_NEVER_AUTO_CLOSE_SENSITIVE",
             input_ref=grievance.status,
             output_ref=new_status,
@@ -296,7 +353,35 @@ def update_grievance_status(
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="SENSITIVE_CASE_CANNOT_BE_AUTO_CLOSED: Human decision required.",
+            detail="SENSITIVE_CASE_CANNOT_BE_AUTO_CLOSED: Authorized human decision required.",
+        )
+
+    # Mandatory human-review approval check before resolution/closure by any staff role
+    if (
+        new_status in SENSITIVE_BLOCKED_STATUSES
+        and (requires_human_review or pending_review is not None)
+        and (pending_review is not None or approved_review is None)
+    ):
+        write_audit_event(
+            db,
+            actor_type=actor.actor_type,
+            actor_id=actor.actor_id,
+            agent_name=agent_name,
+            model_version=model_version,
+            action="ATTEMPT_RESOLVE_WITHOUT_HUMAN_REVIEW",
+            entity_type="grievance",
+            entity_id=grievance.grievance_id,
+            confidence=confidence,
+            reasoning_summary=f"Blocked {new_status} transition because mandatory human-review approval has not been recorded.",
+            policy_rule="BR-03_MANDATORY_HUMAN_REVIEW_APPROVAL",
+            input_ref=grievance.status,
+            output_ref=new_status,
+            result="BLOCKED",
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="HUMAN_REVIEW_APPROVAL_REQUIRED: Record an authorized human-review approval before resolving.",
         )
 
     old_status = grievance.status
@@ -399,10 +484,13 @@ def link_grievances_to_incident(
     similarity_score: float,
     explanation: str,
     actor: ActorContext,
+    active_settings: Settings | None = None,
 ) -> Incident:
     """Group related complaints under a shared root incident while preserving every ticket and timeline."""
     primary = get_grievance_by_id_or_ref(db, primary_id_or_ref)
     duplicate = get_grievance_by_id_or_ref(db, duplicate_id_or_ref)
+    enforce_officer_department_scope(actor, primary, active_settings=active_settings)
+    enforce_officer_department_scope(actor, duplicate, active_settings=active_settings)
 
     if primary.grievance_id == duplicate.grievance_id:
         raise HTTPException(

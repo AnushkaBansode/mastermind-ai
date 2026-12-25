@@ -1,0 +1,41 @@
+import { ChevronRight } from 'lucide-react';
+import { Link } from 'react-router-dom';
+
+export interface BreadcrumbItem {
+  label: string;
+  to?: string;
+}
+
+export function Breadcrumbs({ items }: { items: BreadcrumbItem[] }) {
+  if (items.length === 0) return null;
+  return (
+    <nav aria-label="Breadcrumb" className="mb-4 flex flex-wrap items-center gap-1.5 text-xs">
+      {items.map((item, idx) => {
+        const isLast = idx === items.length - 1;
+        return (
+          <span key={`${item.label}-${idx}`} className="inline-flex items-center gap-1.5">
+            {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-slate-400 dark:text-[#D8DCEB]/45" />}
+            {item.to && !isLast ? (
+              <Link
+                to={item.to}
+                className="font-medium text-indigo-700 hover:underline dark:text-violet-300"
+              >
+                {item.label}
+              </Link>
+            ) : (
+              <span
+                className={
+                  isLast
+                    ? 'font-semibold text-[#0B1026] dark:text-[#F5F3FF]'
+                    : 'text-slate-500 dark:text-[#D8DCEB]/70'
+                }
+              >
+                {item.label}
+              </span>
+            )}
+          </span>
+        );
+      })}
+    </nav>
+  );
+}

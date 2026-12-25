@@ -64,6 +64,7 @@ from app.services.duplicate_service import (
 from app.services.grievance_service import (
     assign_grievance_department,
     create_confirmed_grievance,
+    enforce_officer_department_scope,
     get_grievance_by_id_or_ref,
     link_grievances_to_incident,
     record_human_review_decision,
@@ -166,9 +167,13 @@ def _serialize_grievances_batch(
                     if grievance.identity_hiding
                     else grievance.citizen_session_id
                 ),
-                original_text=grievance.original_text,
-                normalised_text=grievance.normalised_text,
-                ai_summary=grievance.ai_summary,
+                original_text=redact_sensitive_text(should_mask, grievance.original_text),
+                normalised_text=redact_sensitive_text(should_mask, grievance.normalised_text),
+                ai_summary=(
+                    redact_sensitive_text(should_mask, grievance.ai_summary)
+                    if grievance.ai_summary is not None
+                    else None
+                ),
                 language=grievance.language,
                 category_id=grievance.category_id,
                 category_label=(
@@ -197,7 +202,16 @@ def _serialize_grievances_batch(
                 due_at=grievance.due_at,
                 resolved_at=grievance.resolved_at,
                 status_history=[
-                    StatusHistoryOut.model_validate(r) for r in history_by_gid[grievance.grievance_id]
+                    StatusHistoryOut(
+                        id=r.id,
+                        from_status=r.from_status,
+                        to_status=r.to_status,
+                        actor_type=r.actor_type,
+                        actor_id=r.actor_id,
+                        note=redact_sensitive_text(should_mask, r.note),
+                        created_at=r.created_at,
+                    )
+                    for r in history_by_gid[grievance.grievance_id]
                 ],
                 notifications=[
                     serialize_notification(n, public_reference=grievance.public_reference)
@@ -226,17 +240,32 @@ def _resolve_runtime_settings(request: Request) -> Settings:
 
 
 @router.get("/health")
-def health_check(request: Request, db: Session = Depends(get_db)) -> dict[str, object]:
-    """Verify API liveness and active database dialect connectivity."""
+def health_check(request: Request, db: Session = Depends(get_db)) -> JSONResponse:
+    """Verify API liveness and active database dialect connectivity safely."""
     active_settings = _resolve_runtime_settings(request)
-    db.execute(text("SELECT 1"))
-    dialect = db.bind.dialect.name if db.bind is not None else "unknown"
-    return {
-        "status": "ok",
-        "database_dialect": dialect,
-        "postgres_configured": active_settings.is_postgres_configured(),
-        "auth_mode": "production" if active_settings.is_production() else "development",
-    }
+    dialect = db.bind.dialect.name if getattr(db, "bind", None) is not None else "unknown"
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "unavailable",
+                "database": "unavailable",
+                "database_dialect": dialect,
+                "postgres_configured": active_settings.is_postgres_configured(),
+                "auth_mode": "production" if active_settings.is_production() else "development",
+            },
+        )
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "status": "ok",
+            "database_dialect": dialect,
+            "postgres_configured": active_settings.is_postgres_configured(),
+            "auth_mode": "production" if active_settings.is_production() else "development",
+        },
+    )
 
 
 @router.get("/health/ready")
@@ -429,22 +458,48 @@ def list_departments(db: Session = Depends(get_db)) -> list[DepartmentOut]:
 
 @router.get("/grievances/history", response_model=list[HistoricalGrievanceOut])
 def list_historical_grievances(
+    request: Request,
     category_id: str | None = None,
     department_id: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    _actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER", "AI_SYSTEM")),
+    actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER", "AI_SYSTEM")),
     db: Session = Depends(get_db),
 ) -> list[HistoricalGrievanceOut]:
+    active_settings = _resolve_runtime_settings(request)
     stmt = select(HistoricalGrievance)
+    if actor.actor_type == "OFFICER":
+        if active_settings.is_production() and not actor.department_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="OFFICER_DEPARTMENT_SCOPE_REQUIRED: Officer account lacks an authorized department assignment.",
+            )
+        if actor.department_id:
+            if department_id and department_id != actor.department_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="CROSS_DEPARTMENT_ACCESS_FORBIDDEN: Officers may only query historical cases in their department.",
+                )
+            stmt = stmt.where(HistoricalGrievance.department_id == actor.department_id)
     if category_id:
         stmt = stmt.where(HistoricalGrievance.category_id == category_id)
-    if department_id:
+    if department_id and (actor.actor_type != "OFFICER" or not actor.department_id):
         stmt = stmt.where(HistoricalGrievance.department_id == department_id)
     rows = db.scalars(
         stmt.order_by(HistoricalGrievance.grievance_id.asc()).offset(offset).limit(limit)
     ).all()
-    return [HistoricalGrievanceOut.model_validate(r) for r in rows]
+    privileged_mask_view = actor.actor_type in {"HUMAN_REVIEWER", "SUPERVISOR"}
+    items: list[HistoricalGrievanceOut] = []
+    for r in rows:
+        out = HistoricalGrievanceOut.model_validate(r)
+        if (r.identity_hiding or r.sensitive) and not privileged_mask_view:
+            out.complaint_text = "Protected (Identity Masked)"
+            out.broad_location_taluka = "Protected (Identity Masked)"
+            out.broad_location_locality = "Protected (Identity Masked)"
+            if out.resolution_text is not None:
+                out.resolution_text = "Protected (Identity Masked)"
+        items.append(out)
+    return items
 
 
 @router.post("/grievances", response_model=GrievanceDetailOut, status_code=status.HTTP_201_CREATED)
@@ -487,9 +542,22 @@ def list_grievances(
 ) -> list[GrievanceDetailOut]:
     active_settings = _resolve_runtime_settings(request)
     stmt = select(Grievance)
+    if actor.actor_type == "OFFICER":
+        if active_settings.is_production() and not actor.department_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="OFFICER_DEPARTMENT_SCOPE_REQUIRED: Officer account lacks an authorized department assignment.",
+            )
+        if actor.department_id:
+            if department_id and department_id != actor.department_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="CROSS_DEPARTMENT_ACCESS_FORBIDDEN: Officers may only list grievances in their department.",
+                )
+            stmt = stmt.where(Grievance.department_id == actor.department_id)
     if status_filter:
         stmt = stmt.where(Grievance.status == status_filter)
-    if department_id:
+    if department_id and (actor.actor_type != "OFFICER" or not actor.department_id):
         stmt = stmt.where(Grievance.department_id == department_id)
     rows = list(
         db.scalars(stmt.order_by(Grievance.created_at.desc()).offset(offset).limit(limit)).all()
@@ -505,6 +573,7 @@ def list_grievances(
 @router.get("/grievances/{id_or_ref}", response_model=GrievanceDetailOut)
 def get_grievance(
     id_or_ref: str,
+    request: Request,
     actor: ActorContext | None = Depends(get_optional_actor),
     db: Session = Depends(get_db),
 ) -> GrievanceDetailOut:
@@ -513,6 +582,7 @@ def get_grievance(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required to inspect grievance details.",
         )
+    active_settings = _resolve_runtime_settings(request)
     grievance = get_grievance_by_id_or_ref(db, id_or_ref)
     if (
         actor.actor_type == "CITIZEN"
@@ -523,6 +593,7 @@ def get_grievance(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Citizens may only view grievances belonging to their session.",
         )
+    enforce_officer_department_scope(actor, grievance, active_settings=active_settings)
     return _serialize_grievance(db, grievance, actor)
 
 
@@ -530,9 +601,11 @@ def get_grievance(
 def assign_grievance(
     id_or_ref: str,
     payload: AssignGrievanceRequest,
+    request: Request,
     actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER", "AI_SYSTEM")),
     db: Session = Depends(get_db),
 ) -> GrievanceDetailOut:
+    active_settings = _resolve_runtime_settings(request)
     grievance = assign_grievance_department(
         db,
         id_or_ref=id_or_ref,
@@ -543,6 +616,7 @@ def assign_grievance(
         agent_name=payload.agent_name,
         model_version=payload.model_version,
         confidence=payload.confidence,
+        active_settings=active_settings,
     )
     return _serialize_grievance(db, grievance, actor)
 
@@ -551,9 +625,11 @@ def assign_grievance(
 def patch_grievance_status(
     id_or_ref: str,
     payload: UpdateStatusRequest,
+    request: Request,
     actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER", "AI_SYSTEM")),
     db: Session = Depends(get_db),
 ) -> GrievanceDetailOut:
+    active_settings = _resolve_runtime_settings(request)
     grievance = update_grievance_status(
         db,
         id_or_ref=id_or_ref,
@@ -563,6 +639,7 @@ def patch_grievance_status(
         agent_name=payload.agent_name,
         model_version=payload.model_version,
         confidence=payload.confidence,
+        active_settings=active_settings,
     )
     return _serialize_grievance(db, grievance, actor)
 
@@ -570,9 +647,11 @@ def patch_grievance_status(
 @router.post("/incidents/link", response_model=IncidentOut)
 def link_incident_endpoint(
     payload: LinkIncidentRequest,
+    request: Request,
     actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER", "AI_SYSTEM")),
     db: Session = Depends(get_db),
 ) -> IncidentOut:
+    active_settings = _resolve_runtime_settings(request)
     incident = link_grievances_to_incident(
         db,
         primary_id_or_ref=payload.primary_id_or_ref,
@@ -580,17 +659,20 @@ def link_incident_endpoint(
         similarity_score=payload.similarity_score,
         explanation=payload.explanation,
         actor=actor,
+        active_settings=active_settings,
     )
-    linked_refs = list(
-        db.scalars(
-            select(Grievance.public_reference).where(Grievance.root_incident_id == incident.incident_id)
-        ).all()
+    linked_rows = list(
+        db.scalars(select(Grievance).where(Grievance.root_incident_id == incident.incident_id)).all()
     )
+    linked_refs = [g.public_reference for g in linked_rows]
+    privileged_mask_view = actor.actor_type in {"HUMAN_REVIEWER", "SUPERVISOR"}
+    has_protected = any(g.identity_hiding for g in linked_rows)
+    should_mask = has_protected and not privileged_mask_view
     return IncidentOut(
         incident_id=incident.incident_id,
-        incident_title=incident.incident_title,
-        broad_location_taluka=incident.broad_location_taluka,
-        broad_location_locality=incident.broad_location_locality,
+        incident_title=redact_sensitive_text(should_mask, incident.incident_title),
+        broad_location_taluka=redact_sensitive_text(should_mask, incident.broad_location_taluka),
+        broad_location_locality=redact_sensitive_text(should_mask, incident.broad_location_locality),
         status=incident.status,
         first_seen_at=incident.first_seen_at,
         last_seen_at=incident.last_seen_at,
@@ -601,22 +683,37 @@ def link_incident_endpoint(
 @router.get("/incidents/{incident_id}", response_model=IncidentOut)
 def get_incident(
     incident_id: str,
-    _actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER", "AI_SYSTEM")),
+    request: Request,
+    actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER", "AI_SYSTEM")),
     db: Session = Depends(get_db),
 ) -> IncidentOut:
+    active_settings = _resolve_runtime_settings(request)
     incident = db.get(Incident, incident_id)
     if incident is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
-    linked_refs = list(
-        db.scalars(
-            select(Grievance.public_reference).where(Grievance.root_incident_id == incident.incident_id)
-        ).all()
+    linked_rows = list(
+        db.scalars(select(Grievance).where(Grievance.root_incident_id == incident.incident_id)).all()
     )
+    if actor.actor_type == "OFFICER":
+        if active_settings.is_production() and not actor.department_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="OFFICER_DEPARTMENT_SCOPE_REQUIRED: Officer account lacks an authorized department assignment.",
+            )
+        if actor.department_id and not any(g.department_id == actor.department_id for g in linked_rows):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CROSS_DEPARTMENT_ACCESS_FORBIDDEN: Incident does not belong to officer's authorized department.",
+            )
+    linked_refs = [g.public_reference for g in linked_rows]
+    privileged_mask_view = actor.actor_type in {"HUMAN_REVIEWER", "SUPERVISOR"}
+    has_protected = any(g.identity_hiding for g in linked_rows)
+    should_mask = has_protected and not privileged_mask_view
     return IncidentOut(
         incident_id=incident.incident_id,
-        incident_title=incident.incident_title,
-        broad_location_taluka=incident.broad_location_taluka,
-        broad_location_locality=incident.broad_location_locality,
+        incident_title=redact_sensitive_text(should_mask, incident.incident_title),
+        broad_location_taluka=redact_sensitive_text(should_mask, incident.broad_location_taluka),
+        broad_location_locality=redact_sensitive_text(should_mask, incident.broad_location_locality),
         status=incident.status,
         first_seen_at=incident.first_seen_at,
         last_seen_at=incident.last_seen_at,
@@ -707,14 +804,64 @@ def submit_human_review_decision(
 
 def _fetch_audit_events(
     db: Session,
+    *,
+    actor: ActorContext,
+    active_settings: Settings,
     entity_id: str | None = None,
     actor_type: str | None = None,
     limit: int = 100,
     offset: int = 0,
 ) -> list[AuditEventOut]:
     stmt = select(AuditEvent)
-    if entity_id:
+    if actor.actor_type == "OFFICER":
+        if active_settings.is_production() and not actor.department_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="OFFICER_DEPARTMENT_SCOPE_REQUIRED: Officer account lacks an authorized department assignment.",
+            )
+        allowed_grievance_stmt = select(Grievance.grievance_id).where(
+            Grievance.sensitive.is_(False),
+            Grievance.identity_hiding.is_(False),
+        )
+        if actor.department_id:
+            allowed_grievance_stmt = allowed_grievance_stmt.where(
+                Grievance.department_id == actor.department_id
+            )
+
+        if entity_id:
+            target = db.scalar(
+                select(Grievance).where(
+                    (Grievance.grievance_id == entity_id)
+                    | (Grievance.public_reference == entity_id)
+                )
+            )
+            if target is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="AUDIT_SCOPE_FORBIDDEN: Officers may only query audit events for authorized non-sensitive grievances.",
+                )
+            if target.sensitive or target.identity_hiding:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="AUDIT_SCOPE_FORBIDDEN: Sensitive grievance audit logs require HUMAN_REVIEWER or SUPERVISOR authorization.",
+                )
+            if actor.department_id and target.department_id != actor.department_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="CROSS_DEPARTMENT_ACCESS_FORBIDDEN: Grievance belongs to another department.",
+                )
+            stmt = stmt.where(
+                AuditEvent.entity_type == "grievance",
+                AuditEvent.entity_id == target.grievance_id,
+            )
+        else:
+            stmt = stmt.where(
+                AuditEvent.entity_type == "grievance",
+                AuditEvent.entity_id.in_(allowed_grievance_stmt),
+            )
+    elif entity_id:
         stmt = stmt.where(AuditEvent.entity_id == entity_id)
+
     if actor_type:
         stmt = stmt.where(AuditEvent.actor_type == actor_type)
     rows = db.scalars(stmt.order_by(AuditEvent.timestamp.desc()).offset(offset).limit(limit)).all()
@@ -723,37 +870,71 @@ def _fetch_audit_events(
 
 @router.get("/audit", response_model=list[AuditEventOut])
 def query_audit(
+    request: Request,
     entity_id: str | None = None,
     actor_type: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    _actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER")),
+    actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER")),
     db: Session = Depends(get_db),
 ) -> list[AuditEventOut]:
-    return _fetch_audit_events(db, entity_id=entity_id, actor_type=actor_type, limit=limit, offset=offset)
+    active_settings = _resolve_runtime_settings(request)
+    return _fetch_audit_events(
+        db,
+        actor=actor,
+        active_settings=active_settings,
+        entity_id=entity_id,
+        actor_type=actor_type,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/audit-logs", response_model=list[AuditEventOut])
 def query_audit_logs(
+    request: Request,
     entity_id: str | None = None,
     actor_type: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    _actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER")),
+    actor: ActorContext = Depends(require_roles("OFFICER", "SUPERVISOR", "HUMAN_REVIEWER")),
     db: Session = Depends(get_db),
 ) -> list[AuditEventOut]:
-    return _fetch_audit_events(db, entity_id=entity_id, actor_type=actor_type, limit=limit, offset=offset)
+    active_settings = _resolve_runtime_settings(request)
+    return _fetch_audit_events(
+        db,
+        actor=actor,
+        active_settings=active_settings,
+        entity_id=entity_id,
+        actor_type=actor_type,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/dashboard/sla-risk", response_model=SupervisorDashboardOut)
 def get_supervisor_sla_dashboard(
-    _actor: ActorContext = Depends(require_roles("SUPERVISOR", "OFFICER", "HUMAN_REVIEWER")),
+    request: Request,
+    actor: ActorContext = Depends(require_roles("SUPERVISOR", "OFFICER", "HUMAN_REVIEWER")),
     db: Session = Depends(get_db),
 ) -> SupervisorDashboardOut:
     """Compute department workloads, ML SLA risk escalations, and incident clusters from PostgreSQL."""
+    active_settings = _resolve_runtime_settings(request)
+    if actor.actor_type == "OFFICER" and active_settings.is_production() and not actor.department_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="OFFICER_DEPARTMENT_SCOPE_REQUIRED: Officer account lacks an authorized department assignment.",
+        )
+
     now = datetime.now(timezone.utc)
-    departments = db.scalars(select(Department).order_by(Department.department_id.asc())).all()
-    grievances = db.scalars(select(Grievance).order_by(Grievance.created_at.desc())).all()
+    dept_stmt = select(Department).order_by(Department.department_id.asc())
+    grv_stmt = select(Grievance).order_by(Grievance.created_at.desc())
+    if actor.actor_type == "OFFICER" and actor.department_id:
+        dept_stmt = dept_stmt.where(Department.department_id == actor.department_id)
+        grv_stmt = grv_stmt.where(Grievance.department_id == actor.department_id)
+
+    departments = db.scalars(dept_stmt).all()
+    grievances = db.scalars(grv_stmt).all()
     incidents = db.scalars(select(Incident).order_by(Incident.last_seen_at.desc())).all()
     persisted_preds = {
         p.grievance_id: p
@@ -782,8 +963,12 @@ def get_supervisor_sla_dashboard(
         for d in departments
     }
 
+    privileged_mask_view = actor.actor_type in {"HUMAN_REVIEWER", "SUPERVISOR"}
+    protected_incidents: set[str] = set()
     escalations: list[EscalationAlertOut] = []
     for g in grievances:
+        if g.root_incident_id and g.identity_hiding:
+            protected_incidents.add(g.root_incident_id)
         if g.status in ("RESOLVED", "CLOSED"):
             continue
         dept_id = g.department_id or "UNASSIGNED"
@@ -838,17 +1023,20 @@ def get_supervisor_sla_dashboard(
                 else (0.9 if risk_band == "CRITICAL" else 0.72)
             )
             drivers: list[str] = []
-            if pred is not None:
-                try:
-                    loaded = json.loads(pred.drivers_json)
-                    if isinstance(loaded, list):
-                        drivers = [str(x) for x in loaded]
-                except json.JSONDecodeError:
-                    drivers = []
-            if not drivers:
-                if remaining_hours is not None:
-                    drivers.append(f"Remaining time: {remaining_hours:.1f} hrs")
-                drivers.extend([f"Urgency: {g.urgency}", f"Status: {g.status}"])
+            if g.identity_hiding and not privileged_mask_view:
+                drivers = ["Protected (Identity Masked)"]
+            else:
+                if pred is not None:
+                    try:
+                        loaded = json.loads(pred.drivers_json)
+                        if isinstance(loaded, list):
+                            drivers = [str(x) for x in loaded]
+                    except json.JSONDecodeError:
+                        drivers = []
+                if not drivers:
+                    if remaining_hours is not None:
+                        drivers.append(f"Remaining time: {remaining_hours:.1f} hrs")
+                    drivers.extend([f"Urgency: {g.urgency}", f"Status: {g.status}"])
 
             escalations.append(
                 EscalationAlertOut(
@@ -880,11 +1068,14 @@ def get_supervisor_sla_dashboard(
     incident_clusters: list[IncidentClusterOut] = []
     for inc in incidents:
         linked_refs = refs_by_incident.get(inc.incident_id, [])
+        if actor.actor_type == "OFFICER" and actor.department_id and not linked_refs:
+            continue
+        should_mask_inc = (inc.incident_id in protected_incidents) and not privileged_mask_view
         incident_clusters.append(
             IncidentClusterOut(
                 root_incident_id=inc.incident_id,
-                title=inc.incident_title,
-                locality=inc.broad_location_locality,
+                title=redact_sensitive_text(should_mask_inc, inc.incident_title),
+                locality=redact_sensitive_text(should_mask_inc, inc.broad_location_locality),
                 linked_references=linked_refs,
                 first_seen_at=inc.first_seen_at,
                 last_seen_at=inc.last_seen_at,
@@ -902,12 +1093,17 @@ def get_supervisor_sla_dashboard(
 @router.post("/dashboard/sla-risk/{escalation_id}/acknowledge")
 def acknowledge_supervisor_escalation(
     escalation_id: str,
+    request: Request,
     actor: ActorContext = Depends(require_roles("SUPERVISOR", "OFFICER")),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """Record supervisor acknowledgment of an active SLA escalation alert."""
+    active_settings = _resolve_runtime_settings(request)
     esc = db.get(Escalation, escalation_id)
     if esc is not None:
+        linked_g = db.get(Grievance, esc.grievance_id)
+        if linked_g is not None:
+            enforce_officer_department_scope(actor, linked_g, active_settings=active_settings)
         esc.acknowledged = True
     write_audit_event(
         db,

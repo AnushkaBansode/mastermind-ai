@@ -7,10 +7,13 @@ import {
   CheckCircle2,
   FileText,
   HelpCircle,
+  Lock,
+  MapPin,
   Mic,
   Sparkles,
 } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
+import { NANDED_TALUKAS } from '../constants/nandedMedia';
 import { ApiError, getActiveIntakeRequestId, setActiveIntakeRequestId } from '../services/apiClient';
 import { grievanceService } from '../services/grievanceService';
 import type {
@@ -22,14 +25,13 @@ import type {
 } from '../types/grievance';
 import {
   AiRecommendationTag,
-  ChessEmblem,
   ConfidenceBadge,
   SensitiveLockBadge,
   StatusChip,
 } from '../components/common/StatusBadges';
+import { MastermindLogo } from '../components/common/BrandLogo';
 import { VoiceCapturePanel } from '../components/intake/VoiceCapturePanel';
 import {
-  AgentPipelineView,
   DuplicateClusterCard,
   PrecedentEvidenceList,
 } from '../components/explainability/ExplainabilityWidgets';
@@ -38,6 +40,7 @@ import {
   HeroConstellationCorner,
   SectionSparkleDivider,
 } from '../components/common/CelestialDecor';
+import { Breadcrumbs, FileUpload } from '../components/ui';
 
 type IntakeMode = 'text' | 'voice';
 type IntakeStage = 'input' | 'review' | 'receipt';
@@ -60,6 +63,9 @@ export function CitizenIntakePage() {
   const [isLoading, setIsLoading] = useState(false);
   const [isClarifying, setIsClarifying] = useState(false);
   const [clarificationReply, setClarificationReply] = useState('');
+  const [landmarkNote, setLandmarkNote] = useState('');
+  const [shareGpsConsent, setShareGpsConsent] = useState(false);
+  const [gpsCoords, setGpsCoords] = useState<string | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -195,9 +201,16 @@ export function CitizenIntakePage() {
 
     setIsLoading(true);
     try {
+      const cleanedLandmark = landmarkNote.trim();
+      const draftToSubmit = cleanedLandmark
+        ? {
+            ...editableDraft,
+            description: `${editableDraft.description.trim()} [Landmark: ${cleanedLandmark}]`,
+          }
+        : editableDraft;
       const submitted = await grievanceService.confirmAndSubmitDraft(
         draftResponse.request_id,
-        editableDraft,
+        draftToSubmit,
         draftResponse.language,
         explicitlyConfirmed
       );
@@ -222,6 +235,9 @@ export function CitizenIntakePage() {
     setRawText('');
     setVoiceTranscript('');
     setCapturedAudio(null);
+    setLandmarkNote('');
+    setShareGpsConsent(false);
+    setGpsCoords(null);
     setDraftResponse(null);
     setEditableDraft(null);
     setClarificationReply('');
@@ -235,6 +251,12 @@ export function CitizenIntakePage() {
 
   return (
     <div className="space-y-6">
+      <Breadcrumbs
+        items={[
+          { label: t.portals.citizen.name, to: '/citizen/dashboard' },
+          { label: t.portals.citizen.nav.register },
+        ]}
+      />
       {/* Midnights Strategic Hero Card */}
       <section className="midnights-hero chess-grid-subtle group relative overflow-hidden rounded-2xl p-6 sm:p-7">
         <HeroConstellationCorner />
@@ -254,7 +276,7 @@ export function CitizenIntakePage() {
               {t.intake.heroSubtitle}
             </p>
           </div>
-          <ChessEmblem className="hidden h-12 w-12 shrink-0 opacity-95 transition-transform duration-200 group-hover:scale-105 sm:block" />
+          <MastermindLogo className="hidden h-14 w-14 shrink-0 opacity-95 transition-transform duration-200 group-hover:scale-105 sm:block" />
         </div>
 
         {/* 3-Step Tactical Progress Indicator */}
@@ -367,6 +389,10 @@ export function CitizenIntakePage() {
               onAudioCaptured={(blob) => setCapturedAudio(blob)}
             />
           )}
+
+          <div className="mt-4">
+            <FileUpload />
+          </div>
 
           <div className="mt-6 flex justify-end">
             <button
@@ -571,12 +597,18 @@ export function CitizenIntakePage() {
               <input
                 id="draft-taluka"
                 type="text"
+                list="nanded-talukas-list"
                 value={editableDraft.broad_location_taluka}
                 onChange={(e) =>
                   setEditableDraft({ ...editableDraft, broad_location_taluka: e.target.value })
                 }
                 className="w-full rounded-xl border border-[#818CF8]/35 bg-white px-3.5 py-2.5 text-sm text-[#0B1026] focus:border-[#A78BFA] focus:outline-none dark:border-[#A78BFA]/30 dark:bg-[#0B1026]/90 dark:text-[#F5F3FF]"
               />
+              <datalist id="nanded-talukas-list">
+                {NANDED_TALUKAS.map((taluka) => (
+                  <option key={taluka} value={taluka} />
+                ))}
+              </datalist>
             </div>
 
             <div>
@@ -595,6 +627,64 @@ export function CitizenIntakePage() {
                 }
                 className="w-full rounded-xl border border-[#818CF8]/35 bg-white px-3.5 py-2.5 text-sm text-[#0B1026] focus:border-[#A78BFA] focus:outline-none dark:border-[#A78BFA]/30 dark:bg-[#0B1026]/90 dark:text-[#F5F3FF]"
               />
+            </div>
+
+            <div>
+              <label
+                htmlFor="draft-landmark"
+                className="mb-1.5 block text-xs font-semibold text-[#171B3D] dark:text-[#D8DCEB]"
+              >
+                {t.portalHeroes.landmarkLabel}
+              </label>
+              <input
+                id="draft-landmark"
+                type="text"
+                value={landmarkNote}
+                onChange={(e) => setLandmarkNote(e.target.value)}
+                placeholder={t.portalHeroes.landmarkPlaceholder}
+                className="w-full rounded-xl border border-[#818CF8]/35 bg-white px-3.5 py-2.5 text-sm text-[#0B1026] focus:border-[#A78BFA] focus:outline-none dark:border-[#A78BFA]/30 dark:bg-[#0B1026]/90 dark:text-[#F5F3FF]"
+              />
+            </div>
+
+            <div className="midnights-subcard rounded-xl p-3 text-xs space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#0B1026] dark:text-[#F5F3FF]">
+                  <MapPin className="h-3.5 w-3.5 text-emerald-500" />
+                  {t.portalHeroes.districtBadge}
+                </span>
+              </div>
+              <label className="flex cursor-pointer items-start gap-2 text-[11px] text-slate-600 dark:text-[#D8DCEB]/80">
+                <input
+                  type="checkbox"
+                  checked={shareGpsConsent}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setShareGpsConsent(checked);
+                    if (!checked) {
+                      setGpsCoords(null);
+                      return;
+                    }
+                    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+                      navigator.geolocation.getCurrentPosition(
+                        (pos) =>
+                          setGpsCoords(
+                            `${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}`
+                          ),
+                        () => setGpsCoords(t.portalHeroes.gpsDeniedNote)
+                      );
+                    } else {
+                      setGpsCoords(t.portalHeroes.gpsDeniedNote);
+                    }
+                  }}
+                  className="mt-0.5 h-3.5 w-3.5 rounded accent-emerald-500"
+                />
+                <span>{t.portalHeroes.gpsConsentLabel}</span>
+              </label>
+              {gpsCoords && (
+                <p className="font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+                  {gpsCoords}
+                </p>
+              )}
             </div>
           </div>
 
@@ -702,7 +792,7 @@ export function CitizenIntakePage() {
 
             <div className="mt-5 flex flex-wrap gap-3">
               <Link
-                to={`/track/${createdCase.public_reference}`}
+                to={`/citizen/track-grievance/${createdCase.public_reference}`}
                 className="inline-flex items-center gap-2 rounded-xl border border-[#A78BFA]/50 bg-[#171B3D] px-4 py-2.5 text-sm font-semibold text-[#F5F3FF] transition-all duration-150 hover:bg-[#23295C] dark:bg-gradient-to-r dark:from-[#818CF8] dark:to-[#A78BFA] dark:text-[#0B1026] dark:hover:brightness-110"
               >
                 <span>{t.intake.receiptTrackCta}</span>
@@ -720,10 +810,10 @@ export function CitizenIntakePage() {
 
           <SectionSparkleDivider />
 
-          <AgentPipelineView
-            steps={createdCase.workflow_trace}
-            langsmithUrl={createdCase.langsmith_trace_url}
-          />
+          <div className="midnights-subcard flex items-start gap-2.5 rounded-2xl border border-emerald-400/35 p-4 text-xs text-slate-700 dark:text-[#D8DCEB]">
+            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-300" />
+            <span>{t.portalHeroes.citizenPrivacyNote}</span>
+          </div>
           {createdCase.precedents.length > 0 ? (
             <PrecedentEvidenceList precedents={createdCase.precedents} />
           ) : null}

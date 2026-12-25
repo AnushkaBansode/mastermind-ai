@@ -508,6 +508,7 @@ def test_periodic_sla_sweep_idempotency_sensitive_safeguards_and_scheduler_recov
         return TestingSession()
 
     fast_settings = Settings(
+        database_url="",
         sla_sweep_enabled=True,
         sla_sweep_interval_seconds=0.05,
         sla_model_path=test_settings.sla_model_path,

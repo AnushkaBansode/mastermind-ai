@@ -38,6 +38,7 @@ from app.db.models import (  # noqa: E402
     HistoricalGrievance,
     HumanReview,
     Incident,
+    IntakeSession,
 )
 from app.db.session import build_engine, get_db  # noqa: E402
 from app.main import create_application  # noqa: E402
@@ -336,6 +337,10 @@ def test_stage5_5_complete_three_scenarios_security_and_resilience(stage5_final_
         "/api/auth/login",
         json={"role": "OFFICER", "username": "officer_demo", "password": "off-demo-pass", "department_id": "D002"},
     ).json()["access_token"]
+    off_d017_tok = client.post(
+        "/api/auth/login",
+        json={"role": "OFFICER", "username": "officer_wcd", "password": "off-demo-pass", "department_id": "D017"},
+    ).json()["access_token"]
     sup_tok = client.post(
         "/api/auth/login",
         json={"role": "SUPERVISOR", "username": "supervisor_demo", "password": "sup-demo-pass"},
@@ -345,6 +350,7 @@ def test_stage5_5_complete_three_scenarios_security_and_resilience(stage5_final_
         json={"role": "HUMAN_REVIEWER", "username": "reviewer_demo", "password": "rev-demo-pass"},
     ).json()["access_token"]
     off_hdr = {"Authorization": f"Bearer {off_tok}"}
+    off_d017_hdr = {"Authorization": f"Bearer {off_d017_tok}"}
     sup_hdr = {"Authorization": f"Bearer {sup_tok}"}
     rev_hdr = {"Authorization": f"Bearer {rev_tok}"}
 
@@ -366,9 +372,10 @@ def test_stage5_5_complete_three_scenarios_security_and_resilience(stage5_final_
     s1_clarified = client.post(
         f"/api/intake/{s1_draft['request_id']}/clarify",
         headers=cit1_hdr,
-        json={"answer": "Mudkhed Station Road near water tank"},
+        json={"response_text": "Mudkhed Station Road near water tank"},
     )
     assert s1_clarified.status_code == 200
+    assert s1_clarified.json()["clarification_turn_count"] >= 1
     s1_edit = dict(s1_clarified.json()["draft"])
     s1_edit["category_id"] = "C003"
     s1_edit["broad_location_taluka"] = "Mudkhed"
@@ -382,22 +389,35 @@ def test_stage5_5_complete_three_scenarios_security_and_resilience(stage5_final_
     assert s1_confirm.status_code == 200
     s1_payload = s1_confirm.json()
     s1_ref = s1_payload["public_reference"]
+    assert s1_ref.startswith("GRV-")
     assert s1_payload["department_id"] == "D002"
-    assert len(s1_payload["rag_precedents"]) >= 1
+    assert len(s1_payload["precedents"]) >= 1
     assert s1_payload["sla_prediction"]["risk_band"] in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
 
-    # Citizen tracking + cross-citizen ownership + simulated notification check
+    # Citizen tracking + cross-citizen ownership + simulated notification check + DB persistence
     s1_track = client.get(f"/api/grievances/{s1_ref}", headers=cit1_hdr)
     assert s1_track.status_code == 200
+    assert s1_track.json()["department_id"] == "D002"
     assert client.get(f"/api/grievances/{s1_ref}", headers=cit2_hdr).status_code == 403
     cit1_notifs = client.get("/api/notifications", headers=cit1_hdr).json()
     assert any(n["public_reference"] == s1_ref and n["is_simulated"] is True for n in cit1_notifs)
+    with TestingSession() as db:
+        s1_row = db.scalar(select(Grievance).where(Grievance.grievance_id == s1_payload["grievance_id"]))
+        assert s1_row is not None and s1_row.department_id == "D002"
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(AuditEvent)
+                .where(AuditEvent.entity_id == s1_payload["grievance_id"])
+            )
+            or 0
+        ) >= 1
 
     # Voice upload validation + happy path
     bad_mime = client.post(
         "/api/intake/voice",
         headers=cit1_hdr,
-        files={"audio": ("bad.txt", b"not audio", "text/plain")},
+        files={"audio_file": ("bad.txt", b"not audio", "text/plain")},
     )
     assert bad_mime.status_code == 415
 
@@ -405,7 +425,7 @@ def test_stage5_5_complete_three_scenarios_security_and_resilience(stage5_final_
         "/api/intake/voice",
         headers=cit1_hdr,
         data={"language_hint": "en", "transcript_override": "Potholes on Station Road Mudkhed"},
-        files={"audio": ("sample.wav", b"RIFF0000WAVEfmt ", "audio/wav")},
+        files={"audio_file": ("sample.wav", b"RIFF0000WAVEfmt ", "audio/wav")},
     )
     assert good_voice.status_code == 200
     assert "Station Road" in good_voice.json()["transcript"]
@@ -425,11 +445,15 @@ def test_stage5_5_complete_three_scenarios_security_and_resilience(stage5_final_
     )
     assert s2_start.status_code == 200
     s2_body = s2_start.json()
-    assert s2_body["human_review_required"] is True
-    assert s2_body["external_tracing_enabled"] is False
+    assert s2_body["policy"]["human_review_required"] is True
+    assert s2_body["policy"]["sensitive"] is True
+    assert s2_body["policy"]["identity_hiding"] is True
     assert s2_body["langsmith_trace_url"] is None
     assert len(gemini_calls) == calls_before_s2  # Zero external Gemini calls
     assert len(mock_ls.created_runs) == runs_before_s2  # Zero LangSmith external export
+    with TestingSession() as db:
+        sess_row = db.scalar(select(IntakeSession).where(IntakeSession.request_id == s2_body["request_id"]))
+        assert sess_row is not None and sess_row.external_tracing_enabled is False
 
     s2_edit = dict(s2_body["draft"])
     s2_edit["category_id"] = "C017"
@@ -447,7 +471,8 @@ def test_stage5_5_complete_three_scenarios_security_and_resilience(stage5_final_
     assert s2_data["sensitive"] is True
     assert s2_data["identity_hiding"] is True
 
-    # AI_SYSTEM and Officer cannot autonomously resolve sensitive case; PII/location masked for Officer
+    # AI_SYSTEM & D017 OFFICER cannot resolve sensitive case; cross-dept OFFICER D002 gets 403;
+    # D017 OFFICER gets masked text/location; Audit access blocked for OFFICER on sensitive case
     ai_tok = create_access_token(
         actor_type="AI_SYSTEM",
         actor_id="workflow_engine",
@@ -456,32 +481,47 @@ def test_stage5_5_complete_three_scenarios_security_and_resilience(stage5_final_
     assert client.patch(
         f"/api/grievances/{s2_ref}/status",
         headers={"Authorization": f"Bearer {ai_tok}"},
-        json={"status": "RESOLVED", "note": "Attempt AI auto close"},
+        json={"status": "RESOLVED", "reason": "Attempt AI auto close"},
     ).status_code == 403
     assert client.patch(
         f"/api/grievances/{s2_ref}/status",
-        headers=off_hdr,
-        json={"status": "RESOLVED", "note": "Attempt close"},
+        headers=off_d017_hdr,
+        json={"status": "RESOLVED", "reason": "Attempt officer close"},
     ).status_code == 403
-    s2_off_view = client.get(f"/api/grievances/{s2_ref}", headers=off_hdr).json()
+    assert client.get(f"/api/grievances/{s2_ref}", headers=off_hdr).status_code == 403
+    assert client.get(f"/api/audit-logs?entity_id={s2_data['grievance_id']}", headers=off_d017_hdr).status_code == 403
+
+    s2_off_view = client.get(f"/api/grievances/{s2_ref}", headers=off_d017_hdr).json()
+    assert s2_off_view["original_text"] == "Protected (Identity Masked)"
+    assert s2_off_view["normalised_text"] == "Protected (Identity Masked)"
+    assert s2_off_view["broad_location_locality"] == "Protected (Identity Masked)"
     assert "Secret Street House 9" not in str(s2_off_view)
     assert "9988776655" not in str(s2_off_view)
 
-    # Authorized HUMAN_REVIEWER completes review; CITIZEN blocked
+    # Authorized HUMAN_REVIEWER retains unmasked original statement & approves review; CITIZEN & OFFICER blocked
+    rev_view = client.get(f"/api/grievances/{s2_ref}", headers=rev_hdr).json()
+    assert "women harassment" in rev_view["original_text"].lower()
+    assert rev_view["broad_location_locality"] == "Protected (Identity Masked)"
+    assert client.get("/api/reviews", headers=off_d017_hdr).status_code == 403
     reviews = client.get("/api/reviews", headers=rev_hdr).json()
     s2_rev = next(r for r in reviews if r["grievance_id"] == s2_data["grievance_id"])
     assert client.post(
         f"/api/reviews/{s2_rev['review_id']}/decision",
         headers=cit1_hdr,
-        json={"decision": "APPROVE_ROUTING", "reason": "Unauthorized attempt"},
+        json={"decision": "APPROVED", "reason": "Unauthorized attempt"},
     ).status_code == 403
     rev_ok = client.post(
         f"/api/reviews/{s2_rev['review_id']}/decision",
         headers=rev_hdr,
-        json={"decision": "APPROVE_ROUTING", "reason": "Verified confidential support routing."},
+        json={"decision": "APPROVED", "reason": "Verified confidential support routing."},
     )
     assert rev_ok.status_code == 200
-    assert rev_ok.json()["decision"] == "APPROVE_ROUTING"
+    assert rev_ok.json()["decision"] == "APPROVED"
+
+    # Supervisor audit trail records review approval & blocked attempts
+    s2_audits = client.get(f"/api/audit-logs?entity_id={s2_data['grievance_id']}", headers=sup_hdr).json()
+    assert any(a["action"] == "ATTEMPT_AUTO_CLOSE_SENSITIVE" and a["result"] == "BLOCKED" for a in s2_audits)
+    assert any(a["action"] == "ATTEMPT_UNAUTHORIZED_CLOSE_PROTECTED" and a["result"] == "BLOCKED" for a in s2_audits)
 
     # ------------------------------------------------------------------
     # SCENARIO 3: Duplicate Water Complaints -> Shared Incident + SLA Sweep
@@ -505,12 +545,29 @@ def test_stage5_5_complete_three_scenarios_security_and_resilience(stage5_final_
     assert s3_confirm.status_code == 200
     s3_data = s3_confirm.json()
     assert s3_data["public_reference"] != s1_ref
+    assert s3_data["grievance_id"] != s1_payload["grievance_id"]
     assert s3_data["root_incident_id"] is not None
     assert len(s3_data["duplicate_candidates"]) >= 1
 
     inc = client.get(f"/api/incidents/{s3_data['root_incident_id']}", headers=off_hdr)
     assert inc.status_code == 200
-    assert len(inc.json()["linked_grievance_ids"]) >= 2
+    assert len(inc.json()["linked_references"]) >= 2
+    assert set([s1_ref, s3_data["public_reference"]]).issubset(set(inc.json()["linked_references"]))
+    # Cross-department officer D017 cannot view D002 incident or D002 grievance
+    assert client.get(f"/api/incidents/{s3_data['root_incident_id']}", headers=off_d017_hdr).status_code == 403
+    assert client.get(f"/api/grievances/{s3_data['public_reference']}", headers=off_d017_hdr).status_code == 403
+
+    # Independent status update preserves separate timelines for S1 vs S3
+    assert (
+        client.patch(
+            f"/api/grievances/{s1_ref}/status",
+            headers=off_hdr,
+            json={"status": "IN_PROGRESS", "reason": "Crew dispatched for primary report."},
+        ).status_code
+        == 200
+    )
+    assert client.get(f"/api/grievances/{s1_ref}", headers=cit1_hdr).json()["status"] == "IN_PROGRESS"
+    assert client.get(f"/api/grievances/{s3_data['public_reference']}", headers=cit2_hdr).json()["status"] == "ASSIGNED"
 
     # Move S3 deadline near breach and run idempotent SLA sweep + supervisor acknowledgment
     with TestingSession() as db:
