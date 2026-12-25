@@ -1,12 +1,20 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AccessibilityProvider } from './context/AccessibilityContext';
+import { AuthProvider } from './context/AuthContext';
 import { LanguageProvider } from './context/LanguageContext';
 import { ThemeProvider } from './context/ThemeContext';
+import { ProtectedRoute } from './components/auth/ProtectedRoute';
 import { AppShell } from './components/layout/AppShell';
 import { PublicLandingPage } from './pages/PublicLandingPage';
 import { LoginPage } from './pages/LoginPage';
-import { CitizenPortalPage } from './pages/CitizenPortalPage';
 import { PublicInfoPage } from './pages/PublicInfoPage';
+import { NandedCitizenHomePage } from './pages/citizen/NandedCitizenHomePage';
+import { NandedSubmitComplaintPage } from './pages/citizen/NandedSubmitComplaintPage';
+import { NandedMyComplaintsPage } from './pages/citizen/NandedMyComplaintsPage';
+import { NandedTrackComplaintPage } from './pages/citizen/NandedTrackComplaintPage';
+import { NandedNotificationsPage } from './pages/citizen/NandedNotificationsPage';
+import { NandedFeedbackAppealsPage } from './pages/citizen/NandedFeedbackAppealsPage';
+import { NandedHelpSupportPage } from './pages/citizen/NandedHelpSupportPage';
 import { CitizenIntakePage } from './pages/CitizenIntakePage';
 import { CitizenTrackingPage } from './pages/CitizenTrackingPage';
 import { OfficerDashboardPage } from './pages/OfficerDashboardPage';
@@ -20,7 +28,7 @@ function WithAppShell({ children }: { children: React.ReactNode }) {
 export function AppRoutes() {
   return (
     <Routes>
-      {/* Public Landing & Informational Routes */}
+      {/* Common Public Website (accessible without authentication) */}
       <Route path="/" element={<PublicLandingPage />} />
       <Route path="/about" element={<PublicInfoPage page="about" />} />
       <Route path="/privacy" element={<PublicInfoPage page="privacy" />} />
@@ -28,12 +36,87 @@ export function AppRoutes() {
       <Route path="/accessibility" element={<PublicInfoPage page="accessibility" />} />
       <Route path="/help" element={<PublicInfoPage page="help" />} />
       <Route path="/sitemap" element={<PublicInfoPage page="sitemap" />} />
-
-      {/* Supported Auth & Citizen Portal Entry Routes */}
       <Route path="/login" element={<LoginPage />} />
-      <Route path="/citizen" element={<CitizenPortalPage />} />
 
-      {/* Existing Functional Citizen Flows (preserved inside AppShell) */}
+      {/* Complete Nanded Citizen Portal — Strictly CITIZEN role only */}
+      <Route
+        path="/citizen"
+        element={
+          <ProtectedRoute allowedRoles={['CITIZEN']}>
+            <NandedCitizenHomePage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/citizen/submit"
+        element={
+          <ProtectedRoute allowedRoles={['CITIZEN']}>
+            <NandedSubmitComplaintPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/citizen/chat"
+        element={<Navigate to="/citizen/submit" replace />}
+      />
+      <Route
+        path="/citizen/complaints"
+        element={
+          <ProtectedRoute allowedRoles={['CITIZEN']}>
+            <NandedMyComplaintsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/citizen/complaints/:referenceId"
+        element={
+          <ProtectedRoute allowedRoles={['CITIZEN']}>
+            <NandedTrackComplaintPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/citizen/track"
+        element={
+          <ProtectedRoute allowedRoles={['CITIZEN']}>
+            <NandedTrackComplaintPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/citizen/track/:referenceId"
+        element={
+          <ProtectedRoute allowedRoles={['CITIZEN']}>
+            <NandedTrackComplaintPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/citizen/notifications"
+        element={
+          <ProtectedRoute allowedRoles={['CITIZEN']}>
+            <NandedNotificationsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/citizen/feedback"
+        element={
+          <ProtectedRoute allowedRoles={['CITIZEN']}>
+            <NandedFeedbackAppealsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/citizen/help"
+        element={
+          <ProtectedRoute allowedRoles={['CITIZEN']}>
+            <NandedHelpSupportPage />
+          </ProtectedRoute>
+        }
+      />
+
+      {/* Preserved Legacy Citizen Routes (keep existing tests & deep links working) */}
       <Route
         path="/submit"
         element={
@@ -42,10 +125,7 @@ export function AppRoutes() {
           </WithAppShell>
         }
       />
-      <Route
-        path="/intake"
-        element={<Navigate to="/submit" replace />}
-      />
+      <Route path="/intake" element={<Navigate to="/citizen/chat" replace />} />
       <Route
         path="/track"
         element={
@@ -63,33 +143,39 @@ export function AppRoutes() {
         }
       />
 
-      {/* Existing Staff Portal Routes (preserved intact for future portal rebuilds) */}
+      {/* Staff Portals — Strictly Role-Protected (existing dashboards preserved intact) */}
       <Route
         path="/officer"
         element={
-          <WithAppShell>
-            <OfficerDashboardPage />
-          </WithAppShell>
-        }
-      />
-      <Route
-        path="/supervisor"
-        element={
-          <WithAppShell>
-            <SupervisorDashboardPage />
-          </WithAppShell>
+          <ProtectedRoute allowedRoles={['OFFICER']}>
+            <WithAppShell>
+              <OfficerDashboardPage />
+            </WithAppShell>
+          </ProtectedRoute>
         }
       />
       <Route
         path="/reviewer"
         element={
-          <WithAppShell>
-            <ReviewerQueuePage />
-          </WithAppShell>
+          <ProtectedRoute allowedRoles={['HUMAN_REVIEWER']}>
+            <WithAppShell>
+              <ReviewerQueuePage />
+            </WithAppShell>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/supervisor"
+        element={
+          <ProtectedRoute allowedRoles={['SUPERVISOR']}>
+            <WithAppShell>
+              <SupervisorDashboardPage />
+            </WithAppShell>
+          </ProtectedRoute>
         }
       />
 
-      {/* Fallback to Public Landing Page */}
+      {/* Fallback */}
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
@@ -100,9 +186,11 @@ export default function App() {
     <ThemeProvider>
       <AccessibilityProvider>
         <LanguageProvider>
-          <BrowserRouter>
-            <AppRoutes />
-          </BrowserRouter>
+          <AuthProvider>
+            <BrowserRouter>
+              <AppRoutes />
+            </BrowserRouter>
+          </AuthProvider>
         </LanguageProvider>
       </AccessibilityProvider>
     </ThemeProvider>

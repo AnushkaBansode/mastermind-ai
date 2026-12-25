@@ -3,6 +3,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from '../App';
 import { AccessibilityProvider } from '../context/AccessibilityContext';
+import { AuthProvider } from '../context/AuthContext';
 import { LanguageProvider } from '../context/LanguageContext';
 import { ThemeProvider } from '../context/ThemeContext';
 
@@ -11,9 +12,11 @@ function renderApp(initialRoute = '/') {
     <ThemeProvider>
       <AccessibilityProvider>
         <LanguageProvider>
-          <MemoryRouter initialEntries={[initialRoute]}>
-            <AppRoutes />
-          </MemoryRouter>
+          <AuthProvider>
+            <MemoryRouter initialEntries={[initialRoute]}>
+              <AppRoutes />
+            </MemoryRouter>
+          </AuthProvider>
         </LanguageProvider>
       </AccessibilityProvider>
     </ThemeProvider>
@@ -159,7 +162,7 @@ describe('MASTERmind AI Public Landing Page (Day 1)', () => {
     expect(within(panel!).getByText(/POST \/api\/auth\/citizen-session/i)).toBeInTheDocument();
   });
 
-  it('opens Login page with honest anonymous citizen session and staff login', async () => {
+  it('opens Login page with anonymous citizen session that redirects to Citizen Dashboard', async () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith('/api/health')) {
@@ -176,6 +179,19 @@ describe('MASTERmind AI Public Landing Page (Day 1)', () => {
           { status: 200 }
         );
       }
+      if (url.endsWith('/api/auth/me')) {
+        return new Response(
+          JSON.stringify({
+            actor_type: 'CITIZEN',
+            actor_id: 'cit-anon-1',
+            session_id: 'sess-anon-1',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/api/notifications')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
       return new Response(JSON.stringify({}), { status: 404 });
     }) as unknown as typeof fetch;
 
@@ -185,8 +201,8 @@ describe('MASTERmind AI Public Landing Page (Day 1)', () => {
     fireEvent.click(screen.getByRole('button', { name: /start anonymous citizen session/i }));
 
     await waitFor(() => {
-      expect(screen.getByText(/active anonymous citizen session/i)).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: /namaskar! welcome to your nanded citizen portal/i })).toBeInTheDocument();
     });
-    expect(screen.getByText('sess-anon-1')).toBeInTheDocument();
+    expect(screen.getAllByRole('link', { name: /submit a complaint/i }).length).toBeGreaterThanOrEqual(1);
   });
 });

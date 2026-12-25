@@ -154,6 +154,44 @@ export function getCachedCitizenAuth(): StoredCitizenAuth | null {
   return null;
 }
 
+export const CITIZEN_AUTH_CHANGED_EVENT = 'mastermind:citizen-auth-changed';
+
+export function getActiveStoredAuth(): { role: Exclude<ActorType, 'AI_SYSTEM'>; token: string; actorId: string; sessionId?: string | null; departmentId?: string | null } | null {
+  // Check staff sessions first, then citizen session (mutually exclusive on sign-in)
+  for (const role of ['SUPERVISOR', 'HUMAN_REVIEWER', 'OFFICER'] as StaffRole[]) {
+    const token = safeReadSessionStorage(`${ROLE_AUTH_STORAGE_PREFIX}${role}`);
+    if (token) {
+      const meta = getCachedStaffSession(role);
+      return {
+        role,
+        token,
+        actorId: meta?.actorId ?? role.toLowerCase(),
+        departmentId: meta?.departmentId ?? null,
+      };
+    }
+  }
+  const citizen = getCachedCitizenAuth();
+  if (citizen?.accessToken) {
+    return {
+      role: 'CITIZEN',
+      token: citizen.accessToken,
+      actorId: citizen.actorId,
+      sessionId: citizen.sessionId,
+    };
+  }
+  return null;
+}
+
+export function clearAllAuthSessions(): void {
+  safeWriteSessionStorage(CITIZEN_AUTH_STORAGE_KEY, null);
+  for (const r of ['OFFICER', 'SUPERVISOR', 'HUMAN_REVIEWER'] as StaffRole[]) {
+    safeWriteSessionStorage(`${ROLE_AUTH_STORAGE_PREFIX}${r}`, null);
+    safeWriteSessionStorage(`${ROLE_META_STORAGE_PREFIX}${r}`, null);
+  }
+  notifyWindowEvent(STAFF_AUTH_CHANGED_EVENT, null);
+  notifyWindowEvent(CITIZEN_AUTH_CHANGED_EVENT, null);
+}
+
 export async function getAuthenticatedActor(role: ActorType): Promise<ActorIdentity | null> {
   let token: string | null = null;
   if (role === 'CITIZEN') {
@@ -167,6 +205,10 @@ export async function getAuthenticatedActor(role: ActorType): Promise<ActorIdent
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     });
+    if (response.status === 401) {
+      clearRoleAuthToken(role);
+      return null;
+    }
     if (!response.ok) return null;
     return (await response.json()) as ActorIdentity;
   } catch {

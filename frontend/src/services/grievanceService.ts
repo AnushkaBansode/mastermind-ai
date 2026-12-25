@@ -851,6 +851,25 @@ export const grievanceService = {
     }
   },
 
+  async listCitizenNotifications(limit = 50): Promise<NotificationRecord[]> {
+    const rows = await apiRequest<RawBackendRecord[]>(
+      `/api/notifications?limit=${limit}`,
+      { requiresAuth: true, authRole: 'CITIZEN' }
+    );
+    return rows.map((n) => ({
+      notification_id: String(n.notification_id ?? ''),
+      grievance_id: String(n.grievance_id ?? ''),
+      channel: String(n.channel ?? 'SIMULATED_PORTAL_SINK'),
+      payload_redacted: String(n.payload_redacted ?? ''),
+      simulated_status: String(n.simulated_status ?? 'SIMULATED_DELIVERED'),
+      is_simulated: true,
+      created_at: String(n.created_at ?? new Date().toISOString()),
+      event_type: typeof n.event_type === 'string' ? n.event_type : undefined,
+      recipient_role: typeof n.recipient_role === 'string' ? n.recipient_role : undefined,
+      public_reference: typeof n.public_reference === 'string' ? n.public_reference : undefined,
+    }));
+  },
+
   async listNotifications(limit = 20): Promise<NotificationRecord[]> {
     if (isDemoPreviewEnabled()) {
       const connected = await apiRequest<RawBackendRecord[]>(

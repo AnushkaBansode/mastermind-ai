@@ -376,9 +376,37 @@ export function PublicLandingPage() {
         </div>
       </section>
 
-      {/* 5. Transparency & Privacy Information */}
+      {/* 5. Transparency & Privacy Information + Accountability Loop USP */}
       <section className="py-14 sm:py-16">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+          <div className="hc-navy-band mb-10 rounded-2xl bg-[#0B1F3A] px-6 py-6 text-white shadow-sm sm:px-8">
+            <p className="text-xs font-bold uppercase tracking-wider text-[#5EEAD4]">
+              AI-Powered Resolution Accountability Loop
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs font-semibold text-white sm:text-sm">
+              {[
+                'Understand',
+                'Detect Duplicates',
+                'Apply Policy',
+                'Route',
+                'Monitor SLA',
+                'Escalate',
+                'Resolve',
+                'Verify',
+                'Close or Reopen',
+              ].map((step, idx, arr) => (
+                <span key={step} className="inline-flex items-center gap-3">
+                  <span>{step}</span>
+                  {idx < arr.length - 1 ? (
+                    <span aria-hidden="true" className="text-[#5EEAD4]/80">
+                      →
+                    </span>
+                  ) : null}
+                </span>
+              ))}
+            </div>
+          </div>
+
           <div className="max-w-2xl">
             <h2 className="hc-text text-2xl font-extrabold tracking-tight text-[#0B1F3A]">
               {copy.transparency.title}
