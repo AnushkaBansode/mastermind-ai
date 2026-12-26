@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
 import time
@@ -9,6 +10,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents.clarification_agent import (
@@ -39,8 +41,14 @@ from app.db.session import SessionLocal
 from app.services.audit_service import write_audit_event
 from app.services.duplicate_service import duplicate_detection_node
 from app.services.grievance_service import create_confirmed_grievance
+from app.services.intake_session_service import (
+    acquire_intake_session_process_lock,
+    assert_intake_lease_owner,
+    lock_intake_session_for_update,
+)
 from app.services.rag_service import rag_precedent_node
 from app.services.sla_service import sla_prediction_node
+from app.workflows.fenced_checkpointer import ensure_fenced_checkpointer
 
 
 def _confirmation_gate_node(
@@ -110,9 +118,27 @@ def _confirmation_gate_node(
         owned_db = SessionLocal()
         db = owned_db
 
+    request_id = str(state.get("request_id") or "")
+    lease_token = configurable.get("lease_token")
+    lease_now_provider = configurable.get("lease_now_provider")
+    current_now = lease_now_provider() if callable(lease_now_provider) else None
+    lock_ctx = acquire_intake_session_process_lock(request_id) if request_id else nullcontext()
+
+    lock_acquired = bool(request_id)
+    if lock_acquired:
+        lock_ctx.__enter__()
     try:
-        request_id = str(state.get("request_id") or "")
-        session_row = db.get(IntakeSession, request_id) if request_id else None
+        session_row = (
+            lock_intake_session_for_update(
+                db,
+                request_id=request_id,
+                actor=citizen_actor or ActorContext(actor_type="AI_SYSTEM", actor_id="langgraph_intake_coordinator"),
+                allow_system=True,
+            )
+            if request_id and db.get(IntakeSession, request_id) is not None
+            else None
+        )
+
         if session_row is not None and session_row.grievance_id:
             existing_grievance = db.get(Grievance, session_row.grievance_id)
             if existing_grievance is not None:
@@ -123,6 +149,36 @@ def _confirmation_gate_node(
                     "citizen_confirmed": True,
                     "confirmed_draft_overrides": {"_next_route": "done"},
                 }
+
+        if session_row is not None and request_id:
+            idem_existing = db.scalar(
+                select(Grievance).where(
+                    Grievance.idempotency_key == request_id,
+                    Grievance.citizen_session_id == session_row.citizen_session_id,
+                )
+            )
+            if idem_existing is not None:
+                session_row.grievance_id = idem_existing.grievance_id
+                session_row.status = "SUBMITTED"
+                session_row.prior_status = None
+                session_row.updated_at = datetime.now(timezone.utc)
+                db.commit()
+                return {
+                    "grievance_id": idem_existing.grievance_id,
+                    "public_reference": idem_existing.public_reference,
+                    "status": idem_existing.status,
+                    "citizen_confirmed": True,
+                    "confirmed_draft_overrides": {"_next_route": "done"},
+                }
+
+        if session_row is not None and lease_token:
+            assert_intake_lease_owner(
+                db,
+                request_id=request_id,
+                lease_token=str(lease_token),
+                expected_statuses=("CONFIRMING",),
+                now=current_now,
+            )
 
         draft = resume_payload.get("draft") if isinstance(resume_payload.get("draft"), dict) else {}
         requested_lang = resume_payload.get("language") or state.get("detected_language") or state.get("language_hint") or "en"
@@ -173,6 +229,7 @@ def _confirmation_gate_node(
             actor=ActorContext(actor_type="AI_SYSTEM", actor_id="langgraph_intake_coordinator"),
             app_settings=app_settings,
             commit_audit=False,
+            lease_token=str(lease_token) if lease_token else None,
         )
 
         # Preserve identity protection in location display
@@ -262,8 +319,17 @@ def _confirmation_gate_node(
             )
 
         if session_row is not None:
+            if lease_token:
+                assert_intake_lease_owner(
+                    db,
+                    request_id=request_id,
+                    lease_token=str(lease_token),
+                    expected_statuses=("CONFIRMING",),
+                    now=current_now,
+                )
             session_row.grievance_id = grievance.grievance_id
             session_row.status = "SUBMITTED"
+            session_row.prior_status = None
             session_row.sensitive = grievance.sensitive
             session_row.identity_hiding = grievance.identity_hiding
             if grievance.sensitive or grievance.identity_hiding:
@@ -303,6 +369,8 @@ def _confirmation_gate_node(
             ],
         }
     finally:
+        if lock_acquired:
+            lock_ctx.__exit__(None, None, None)
         if owned_db is not None:
             owned_db.close()
 
@@ -348,4 +416,5 @@ def build_intake_graph(checkpointer: BaseCheckpointSaver):
     builder.add_edge("rag_precedent", "duplicate_detection")
     builder.add_edge("duplicate_detection", "sla_prediction")
     builder.add_edge("sla_prediction", END)
-    return builder.compile(checkpointer=checkpointer)
+    fenced_checkpointer = ensure_fenced_checkpointer(checkpointer)
+    return builder.compile(checkpointer=fenced_checkpointer)

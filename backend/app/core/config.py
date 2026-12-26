@@ -109,6 +109,8 @@ class Settings(BaseSettings):
     sla_sweep_interval_seconds: float = Field(default=300.0, ge=0.05, le=86400.0)
     sla_warning_hours: float = Field(default=24.0, ge=1.0, le=720.0)
     sla_escalation_hours: float = Field(default=12.0, ge=0.5, le=720.0)
+    intake_lease_ttl_seconds: float = Field(default=60.0, ge=0.1, le=3600.0)
+    intake_lease_renew_interval_seconds: float = Field(default=15.0, ge=0.05, le=600.0)
     cors_origins: list[str] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",

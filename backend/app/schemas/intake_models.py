@@ -21,6 +21,7 @@ class IntakeClarifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     response_text: str = Field(min_length=1, max_length=3000)
+    expected_clarification_turn: int | None = Field(default=None, ge=0)
 
 
 class IntakeDraftFieldsOut(BaseModel):

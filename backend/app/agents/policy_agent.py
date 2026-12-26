@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import time
 from typing import Any, Literal
@@ -20,6 +21,10 @@ from app.db.models import CategoryMaster, IntakeSession
 from app.db.session import SessionLocal
 from app.services.audit_service import write_audit_event
 from app.services.grievance_service import update_grievance_status
+from app.services.intake_session_service import (
+    acquire_intake_session_process_lock,
+    assert_intake_lease_owner,
+)
 from app.services.policy_service import evaluate_category_policy
 
 WorkflowPolicyOutcome = Literal[
@@ -99,6 +104,7 @@ def validate_intake_policy(
     actor: ActorContext | None = None,
     app_settings: Settings = settings,
     commit_audit: bool = False,
+    lease_token: str | None = None,
 ) -> tuple[PolicyValidationResult, dict[str, Any]]:
     """Deterministically evaluate policy, safety rules, human-review routing, and audit logging.
 
@@ -270,19 +276,31 @@ def validate_intake_policy(
         result=audit_result,
     )
 
-    # Sync non-PII privacy/review flags on IntakeSession when present
-    if state.get("request_id"):
-        session_row = db.get(IntakeSession, state["request_id"])
-        if session_row is not None:
-            session_row.sensitive = sensitive
-            session_row.identity_hiding = identity_hiding
-            if sensitive or identity_hiding:
-                session_row.external_tracing_enabled = False
-            session_row.status = next_status
-            session_row.updated_at = datetime.now(timezone.utc)
+    # Sync non-PII privacy/review flags on IntakeSession when present without clobbering active leases
+    req_id = state.get("request_id")
+    lock_ctx = acquire_intake_session_process_lock(str(req_id)) if req_id else nullcontext()
+    with lock_ctx:
+        if req_id:
+            if lease_token is not None:
+                session_row = assert_intake_lease_owner(
+                    db,
+                    request_id=str(req_id),
+                    lease_token=lease_token,
+                    expected_statuses=("CLARIFYING", "CONFIRMING"),
+                )
+            else:
+                session_row = db.get(IntakeSession, req_id)
+            if session_row is not None:
+                session_row.sensitive = sensitive
+                session_row.identity_hiding = identity_hiding
+                if sensitive or identity_hiding:
+                    session_row.external_tracing_enabled = False
+                if session_row.status not in {"CLARIFYING", "CONFIRMING", "SUBMITTED"}:
+                    session_row.status = next_status
+                session_row.updated_at = datetime.now(timezone.utc)
 
-    if commit_audit:
-        db.commit()
+        if commit_audit:
+            db.commit()
 
     result = PolicyValidationResult(
         workflow_outcome=workflow_outcome,
@@ -410,6 +428,7 @@ def policy_validation_node(
             actor=actor,
             app_settings=app_settings,
             commit_audit=bool(owned_db is not None or configurable.get("commit_audit", False)),
+            lease_token=configurable.get("lease_token"),
         )
     finally:
         if owned_db is not None:

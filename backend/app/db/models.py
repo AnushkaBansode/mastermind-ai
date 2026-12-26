@@ -298,6 +298,7 @@ class IntakeSession(Base):
     __tablename__ = "intake_sessions"
     __table_args__ = (
         Index("ix_intake_sessions_expires_at", "expires_at"),
+        Index("ix_intake_sessions_lease_expires_at", "lease_expires_at"),
     )
 
     request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -310,6 +311,10 @@ class IntakeSession(Base):
     sensitive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     identity_hiding: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     external_tracing_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    prior_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     grievance_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("grievances.grievance_id"), unique=True, nullable=True, index=True
     )

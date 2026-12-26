@@ -6,8 +6,11 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
 from langgraph.types import Command
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
+
+from app.agents.classification_agent import fetch_official_categories
 
 from app.agents.intake_state import (
     SupportedLanguage,
@@ -41,8 +44,15 @@ from app.schemas.intake_models import (
 )
 from app.services.audit_service import write_audit_event
 from app.services.intake_session_service import (
+    IntakeLeaseHeartbeat,
+    IntakeLeaseLostError,
+    acquire_intake_clarification_lease,
+    acquire_intake_confirmation_lease,
+    commit_fenced_clarification_sync,
     create_intake_session,
     read_authorized_checkpoint_state,
+    release_completed_confirmation_lease,
+    restore_intake_session_status_if_locked,
     verify_intake_session_ownership,
 )
 from app.services.duplicate_service import build_duplicate_candidates_payload_for_grievance
@@ -483,6 +493,7 @@ def _run_intake_workflow(
         )
 
     session_mode: Any = "voice" if intake_mode == "voice" else "text"
+    # Scope 1 (short DB write + read): create IntakeSession and preload categories, then release DB connection
     session_row = create_intake_session(
         db,
         actor=actor,
@@ -490,11 +501,16 @@ def _run_intake_workflow(
         language_hint=language_hint,
         external_tracing_enabled=False,
     )
+    request_id = session_row.request_id
+    citizen_session_id = session_row.citizen_session_id
+    owner_actor_id = session_row.owner_actor_id
+    official_categories = fetch_official_categories(db)
+    db.close()
 
     initial_state = build_initial_intake_state(
-        request_id=session_row.request_id,
-        citizen_session_id=session_row.citizen_session_id,
-        owner_actor_id=session_row.owner_actor_id,
+        request_id=request_id,
+        citizen_session_id=citizen_session_id,
+        owner_actor_id=owner_actor_id,
         intake_mode=session_mode,
         language_hint=language_hint,
         original_text=cleaned_text,
@@ -502,9 +518,10 @@ def _run_intake_workflow(
         external_tracing_enabled=False,
     )
 
+    # Scope 2 (external LLM / LangSmith network calls): DB session stays closed until policy persistence
     active_tracer = trace_manager or LangSmithTraceManager(app_settings=app_settings)
     with active_tracer.trace_workflow(
-        request_id=session_row.request_id,
+        request_id=request_id,
         workflow_name="intake_voice_workflow" if session_mode == "voice" else "intake_start_workflow",
         agent_name="intake_orchestrator",
         language=language_hint,
@@ -515,17 +532,20 @@ def _run_intake_workflow(
             initial_state,
             {
                 "configurable": {
-                    "thread_id": session_row.request_id,
+                    "thread_id": request_id,
                     "db": db,
+                    "official_categories": official_categories,
                     "actor": actor,
                     "llm_client": llm_client,
                     "app_settings": app_settings,
-                    "commit_audit": False,
+                    "commit_audit": True,
                 }
             },
         )
+        # Release any connection checked out by policy_validation_node before LangSmith update_run HTTP call
+        db.close()
 
-        snapshot = graph.get_state({"configurable": {"thread_id": session_row.request_id}})
+        snapshot = graph.get_state({"configurable": {"thread_id": request_id}})
         state_values = dict(snapshot.values) if isinstance(snapshot.values, dict) else {}
         trace_url = active_tracer.finalize_handle_from_state(
             trace_handle,
@@ -533,35 +553,40 @@ def _run_intake_workflow(
             agent_name="intake_orchestrator",
         )
 
-    write_audit_event(
-        db,
-        actor_type=actor.actor_type,
-        actor_id=actor.actor_id,
-        agent_name="intake_orchestrator",
-        model_version="langgraph-intake-v1",
-        action="INTAKE_VOICE_WORKFLOW_STARTED" if session_mode == "voice" else "INTAKE_WORKFLOW_STARTED",
-        entity_type="intake_session",
-        entity_id=session_row.request_id,
-        confidence=float(state_values.get("classification_confidence") or 0.0),
-        reasoning_summary=(
-            f"Started orchestrated {session_mode} intake workflow and paused at citizen confirmation gate."
-        ),
-        policy_rule=",".join(state_values.get("policy_reason_codes") or ["INTAKE_STARTED"]),
-        input_ref=session_row.request_id,
-        output_ref=str(state_values.get("status") or "INITIALIZED"),
-        result="PENDING_REVIEW",
-    )
-    _sync_session_from_state(
-        db,
-        session_row,
-        state_values,
-        trace_enabled=bool(trace_url is not None),
-    )
-    return _serialize_draft_response(
-        session_row=session_row,
-        state=state_values,
-        trace_url=trace_url,
-    )
+    # Scope 3 (short DB write + response serialization): persist audit & sync session cleanly
+    try:
+        write_audit_event(
+            db,
+            actor_type=actor.actor_type,
+            actor_id=actor.actor_id,
+            agent_name="intake_orchestrator",
+            model_version="langgraph-intake-v1",
+            action="INTAKE_VOICE_WORKFLOW_STARTED" if session_mode == "voice" else "INTAKE_WORKFLOW_STARTED",
+            entity_type="intake_session",
+            entity_id=request_id,
+            confidence=float(state_values.get("classification_confidence") or 0.0),
+            reasoning_summary=(
+                f"Started orchestrated {session_mode} intake workflow and paused at citizen confirmation gate."
+            ),
+            policy_rule=",".join(state_values.get("policy_reason_codes") or ["INTAKE_STARTED"]),
+            input_ref=request_id,
+            output_ref=str(state_values.get("status") or "INITIALIZED"),
+            result="PENDING_REVIEW",
+        )
+        fresh_session = verify_intake_session_ownership(db, request_id=request_id, actor=actor)
+        _sync_session_from_state(
+            db,
+            fresh_session,
+            state_values,
+            trace_enabled=bool(trace_url is not None),
+        )
+        return _serialize_draft_response(
+            session_row=fresh_session,
+            state=state_values,
+            trace_url=trace_url,
+        )
+    finally:
+        db.close()
 
 
 @router.post("/text", response_model=IntakeDraftResponse)
@@ -774,71 +799,127 @@ def submit_intake_clarification(
     trace_manager: LangSmithTraceManager = Depends(get_langsmith_trace_manager),
 ) -> IntakeDraftResponse:
     """Resume an interrupted intake workflow with a citizen clarification reply."""
-    session_row = verify_intake_session_ownership(db, request_id=request_id, actor=actor)
-    if session_row.status == "SUBMITTED" or session_row.grievance_id is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot clarify an intake session that has already been confirmed and submitted.",
-        )
+    current_snap = graph.get_state({"configurable": {"thread_id": request_id}})
+    current_ckpt_vals = getattr(current_snap, "values", None)
+    checkpoint_turn = (
+        int(current_ckpt_vals.get("clarification_turn_count") or 0)
+        if isinstance(current_ckpt_vals, dict)
+        else None
+    )
 
-    with trace_manager.trace_workflow(
+    # Scope 1 (short locked DB transaction): verify ownership, reject stale/concurrent turns, and claim fenced lease
+    grant = acquire_intake_clarification_lease(
+        db,
         request_id=request_id,
-        workflow_name="intake_clarify_workflow",
-        agent_name="clarification_agent",
-        language=session_row.language_hint,
-        text_for_screening=payload.response_text,
-        existing_sensitive=session_row.sensitive,
-        existing_identity_hiding=session_row.identity_hiding,
-    ) as trace_handle:
-        graph.invoke(
-            Command(resume={"action": "clarify", "citizen_response": payload.response_text}),
-            {
-                "configurable": {
-                    "thread_id": request_id,
-                    "db": db,
-                    "actor": actor,
-                    "llm_client": llm_client,
-                    "app_settings": app_settings,
-                    "commit_audit": False,
-                }
-            },
-        )
+        actor=actor,
+        expected_turn=payload.expected_clarification_turn,
+        checkpoint_turn=checkpoint_turn,
+        lease_ttl_seconds=app_settings.intake_lease_ttl_seconds,
+    )
 
-        snapshot = graph.get_state({"configurable": {"thread_id": request_id}})
-        state_values = dict(snapshot.values) if isinstance(snapshot.values, dict) else {}
-        trace_url = trace_manager.finalize_handle_from_state(
-            trace_handle,
+    try:
+        db_bind = db.get_bind()
+        lease_session_factory = sessionmaker(bind=db_bind, autoflush=False, autocommit=False, future=True)
+        official_categories = fetch_official_categories(db)
+        db.close()
+
+        # Scope 2 (external LLM / LangSmith network calls): DB session stays closed; fenced heartbeat renews lease
+        with IntakeLeaseHeartbeat(
+            lease_session_factory,
+            request_id=request_id,
+            lease_token=grant.lease_token,
+            lease_ttl_seconds=app_settings.intake_lease_ttl_seconds,
+            renew_interval_seconds=app_settings.intake_lease_renew_interval_seconds,
+        ) as heartbeat:
+            with trace_manager.trace_workflow(
+                request_id=request_id,
+                workflow_name="intake_clarify_workflow",
+                agent_name="clarification_agent",
+                language=grant.language_hint,
+                text_for_screening=payload.response_text,
+                existing_sensitive=grant.sensitive,
+                existing_identity_hiding=grant.identity_hiding,
+            ) as trace_handle:
+                graph.invoke(
+                    Command(resume={"action": "clarify", "citizen_response": payload.response_text}),
+                    {
+                        "configurable": {
+                            "thread_id": request_id,
+                            "db": db,
+                            "official_categories": official_categories,
+                            "actor": actor,
+                            "llm_client": llm_client,
+                            "app_settings": app_settings,
+                            "commit_audit": True,
+                            "lease_token": grant.lease_token,
+                            "lease_expected_statuses": ("CLARIFYING",),
+                            "lease_db_bind": db_bind,
+                        }
+                    },
+                )
+                db.close()
+
+                if heartbeat.lease_lost_event.is_set():
+                    raise IntakeLeaseLostError("Intake clarification lease was superseded during execution.")
+
+                snapshot = graph.get_state({"configurable": {"thread_id": request_id}})
+                state_values = dict(snapshot.values) if isinstance(snapshot.values, dict) else {}
+                trace_url = trace_manager.finalize_handle_from_state(
+                    trace_handle,
+                    state=state_values,
+                    agent_name="clarification_agent",
+                )
+
+        if heartbeat.lease_lost_event.is_set():
+            raise IntakeLeaseLostError("Intake clarification lease was superseded during execution.")
+
+        # Scope 3 (short locked DB write): verify exact lease_token ownership and commit synced state
+        def _write_clarify_audit(audit_db: Session) -> None:
+            write_audit_event(
+                audit_db,
+                actor_type=actor.actor_type,
+                actor_id=actor.actor_id,
+                agent_name="clarification_agent",
+                model_version="langgraph-intake-v1",
+                action="INTAKE_CLARIFICATION_APPLIED",
+                entity_type="intake_session",
+                entity_id=request_id,
+                confidence=float(state_values.get("classification_confidence") or 0.0),
+                reasoning_summary="Processed citizen clarification reply and re-evaluated classification and policy.",
+                policy_rule=",".join(state_values.get("policy_reason_codes") or ["CLARIFICATION_TURN"]),
+                input_ref=request_id,
+                output_ref=str(state_values.get("status") or "CLARIFICATION_APPLIED"),
+                result="PENDING_REVIEW",
+            )
+
+        session_row = commit_fenced_clarification_sync(
+            db,
+            request_id=request_id,
+            actor=actor,
+            lease_token=grant.lease_token,
+            expected_round=grant.current_round,
+            state_values=state_values,
+            trace_enabled=bool(trace_url is not None),
+            audit_fn=_write_clarify_audit,
+        )
+        response = _serialize_draft_response(
+            session_row=session_row,
             state=state_values,
-            agent_name="clarification_agent",
+            trace_url=trace_url,
         )
-
-    write_audit_event(
-        db,
-        actor_type=actor.actor_type,
-        actor_id=actor.actor_id,
-        agent_name="clarification_agent",
-        model_version="langgraph-intake-v1",
-        action="INTAKE_CLARIFICATION_APPLIED",
-        entity_type="intake_session",
-        entity_id=request_id,
-        confidence=float(state_values.get("classification_confidence") or 0.0),
-        reasoning_summary="Processed citizen clarification reply and re-evaluated classification and policy.",
-        policy_rule=",".join(state_values.get("policy_reason_codes") or ["CLARIFICATION_TURN"]),
-        input_ref=request_id,
-        output_ref=str(state_values.get("status") or "CLARIFICATION_APPLIED"),
-        result="PENDING_REVIEW",
-    )
-    _sync_session_from_state(
-        db,
-        session_row,
-        state_values,
-        trace_enabled=bool(trace_url is not None),
-    )
-    return _serialize_draft_response(
-        session_row=session_row,
-        state=state_values,
-        trace_url=trace_url,
-    )
+        db.close()
+        return response
+    except IntakeLeaseLostError:
+        raise
+    except Exception:
+        restore_intake_session_status_if_locked(
+            db,
+            request_id=request_id,
+            lease_token=grant.lease_token,
+            expected_inflight_status="CLARIFYING",
+            restore_status=grant.prior_status,
+        )
+        raise
 
 
 @router.post("/{request_id}/confirm", response_model=IntakeConfirmResponse)
@@ -854,17 +935,32 @@ def confirm_intake_submission(
     trace_manager: LangSmithTraceManager = Depends(get_langsmith_trace_manager),
 ) -> IntakeConfirmResponse:
     """Explicitly confirm the citizen-reviewed draft and persist the Grievance via Layer 2."""
-    session_row = verify_intake_session_ownership(db, request_id=request_id, actor=actor)
     if not payload.confirmed:
+        # Still validate session ownership/existence before returning 400
+        verify_intake_session_ownership(db, request_id=request_id, actor=actor)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Explicit citizen confirmation (confirmed=true) is required before grievance submission.",
         )
 
-    # Idempotent replay guard 1: existing grievance linked to this IntakeSession
-    if session_row.grievance_id is not None:
-        existing = db.get(Grievance, session_row.grievance_id)
-        if existing is not None:
+    # Scope 1 (short locked DB transaction): atomically acquire fenced confirmation lease or detect replay
+    lease = acquire_intake_confirmation_lease(
+        db,
+        request_id=request_id,
+        actor=actor,
+        idempotency_key=idempotency_key,
+        lease_ttl_seconds=app_settings.intake_lease_ttl_seconds,
+    )
+
+    if lease.lease_status == "ALREADY_CONFIRMED" and lease.existing_grievance_id is not None:
+        try:
+            existing = db.get(Grievance, lease.existing_grievance_id)
+            session_row = verify_intake_session_ownership(db, request_id=request_id, actor=actor)
+            if existing is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Confirmed grievance record could not be located.",
+                )
             state_values = read_authorized_checkpoint_state(
                 db,
                 compiled_graph=graph,
@@ -878,29 +974,12 @@ def confirm_intake_submission(
                 state=state_values,
                 sla_model_path=app_settings.sla_model_path,
             )
+        finally:
+            db.close()
 
-    # Idempotent replay guard 2: caller-supplied Idempotency-Key matching this session's grievance
-    if idempotency_key:
-        by_idem = db.scalar(
-            select(Grievance).where(
-                Grievance.idempotency_key == idempotency_key,
-                Grievance.citizen_session_id == session_row.citizen_session_id,
-            )
-        )
-        if by_idem is not None:
-            state_values = read_authorized_checkpoint_state(
-                db,
-                compiled_graph=graph,
-                request_id=request_id,
-                actor=actor,
-            )
-            return _serialize_confirm_response(
-                db,
-                grievance=by_idem,
-                session_row=session_row,
-                state=state_values,
-                sla_model_path=app_settings.sla_model_path,
-            )
+    assert lease.lease_token is not None
+    db_bind = db.get_bind()
+    lease_session_factory = sessionmaker(bind=db_bind, autoflush=False, autocommit=False, future=True)
 
     draft_dict = payload.draft.model_dump() if payload.draft is not None else {}
     screening_text = " ".join(
@@ -913,87 +992,155 @@ def confirm_intake_submission(
         if v
     )
 
-    with trace_manager.trace_workflow(
-        request_id=request_id,
-        workflow_name="intake_confirm_workflow",
-        agent_name="grievance_coordination_agent",
-        language=payload.language or session_row.language_hint,
-        text_for_screening=screening_text,
-        existing_sensitive=session_row.sensitive,
-        existing_identity_hiding=session_row.identity_hiding,
-    ) as trace_handle:
-        graph.invoke(
-            Command(
-                resume={
-                    "action": "confirm",
-                    "confirmed": True,
-                    "language": payload.language,
-                    "draft": draft_dict,
-                }
-            ),
-            {
-                "configurable": {
-                    "thread_id": request_id,
-                    "db": db,
-                    "actor": actor,
-                    "llm_client": llm_client,
-                    "app_settings": app_settings,
-                    "chroma_persist_directory": app_settings.chroma_persist_directory,
-                    "sla_model_path": app_settings.sla_model_path,
-                }
-            },
-        )
-
-        db.refresh(session_row)
-        if not session_row.grievance_id:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Confirmed grievance persistence did not complete cleanly.",
-            )
-        grievance = db.get(Grievance, session_row.grievance_id)
-        if grievance is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Confirmed grievance record could not be located.",
-            )
-
-        state_values = read_authorized_checkpoint_state(
-            db,
-            compiled_graph=graph,
+    try:
+        with IntakeLeaseHeartbeat(
+            lease_session_factory,
             request_id=request_id,
-            actor=actor,
-        )
-        if (
-            int(state_values.get("clarification_turn_count") or session_row.clarification_round or 0) > 0
-            or bool(state_values.get("clarification_history"))
-        ) and not has_recent_notification(
-            db,
-            grievance_id=grievance.grievance_id,
-            event_type="CLARIFICATION_REQUESTED",
-            recipient_role="CITIZEN",
-        ):
-            send_mock_notification(
-                db,
-                grievance=grievance,
-                event_type="CLARIFICATION_REQUESTED",
-                recipient_role="CITIZEN",
-                channel="SIMULATED_PORTAL_SINK",
-                message=(
-                    f"Intake clarification completed prior to submission on {grievance.public_reference}."
-                ),
-            )
-            db.commit()
-        trace_url = trace_manager.finalize_handle_from_state(
-            trace_handle,
-            state=state_values,
-            agent_name="grievance_coordination_agent",
-        )
+            lease_token=lease.lease_token,
+            lease_ttl_seconds=app_settings.intake_lease_ttl_seconds,
+            renew_interval_seconds=app_settings.intake_lease_renew_interval_seconds,
+        ) as heartbeat:
+            with trace_manager.trace_workflow(
+                request_id=request_id,
+                workflow_name="intake_confirm_workflow",
+                agent_name="grievance_coordination_agent",
+                language=payload.language or lease.language_hint,
+                text_for_screening=screening_text,
+                existing_sensitive=lease.sensitive,
+                existing_identity_hiding=lease.identity_hiding,
+            ) as trace_handle:
+                graph.invoke(
+                    Command(
+                        resume={
+                            "action": "confirm",
+                            "confirmed": True,
+                            "language": payload.language,
+                            "draft": draft_dict,
+                        }
+                    ),
+                    {
+                        "configurable": {
+                            "thread_id": request_id,
+                            "db": db,
+                            "actor": actor,
+                            "llm_client": llm_client,
+                            "app_settings": app_settings,
+                            "chroma_persist_directory": app_settings.chroma_persist_directory,
+                            "sla_model_path": app_settings.sla_model_path,
+                            "lease_token": lease.lease_token,
+                            "lease_expected_statuses": ("CONFIRMING", "SUBMITTED"),
+                            "lease_db_bind": db_bind,
+                        }
+                    },
+                )
 
-    return _serialize_confirm_response(
-        db,
-        grievance=grievance,
-        session_row=session_row,
-        state=state_values,
-        trace_url=trace_url,
-        sla_model_path=app_settings.sla_model_path,
-    )
+                if heartbeat.lease_lost_event.is_set():
+                    raise IntakeLeaseLostError("Intake confirmation lease was superseded during execution.")
+
+                session_row = verify_intake_session_ownership(db, request_id=request_id, actor=actor)
+                if not session_row.grievance_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Confirmed grievance persistence did not complete cleanly.",
+                    )
+                grievance = db.get(Grievance, session_row.grievance_id)
+                if grievance is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Confirmed grievance record could not be located.",
+                    )
+
+                state_values = read_authorized_checkpoint_state(
+                    db,
+                    compiled_graph=graph,
+                    request_id=request_id,
+                    actor=actor,
+                )
+                if (
+                    int(state_values.get("clarification_turn_count") or session_row.clarification_round or 0) > 0
+                    or bool(state_values.get("clarification_history"))
+                ) and not has_recent_notification(
+                    db,
+                    grievance_id=grievance.grievance_id,
+                    event_type="CLARIFICATION_REQUESTED",
+                    recipient_role="CITIZEN",
+                ):
+                    send_mock_notification(
+                        db,
+                        grievance=grievance,
+                        event_type="CLARIFICATION_REQUESTED",
+                        recipient_role="CITIZEN",
+                        channel="SIMULATED_PORTAL_SINK",
+                        message=(
+                            f"Intake clarification completed prior to submission on {grievance.public_reference}."
+                        ),
+                    )
+                    db.commit()
+
+                trace_url = trace_manager.finalize_handle_from_state(
+                    trace_handle,
+                    state=state_values,
+                    agent_name="grievance_coordination_agent",
+                )
+                response = _serialize_confirm_response(
+                    db,
+                    grievance=grievance,
+                    session_row=session_row,
+                    state=state_values,
+                    trace_url=trace_url,
+                    sla_model_path=app_settings.sla_model_path,
+                )
+                release_completed_confirmation_lease(
+                    db,
+                    request_id=request_id,
+                    lease_token=lease.lease_token,
+                )
+                return response
+    except IntakeLeaseLostError:
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        db.close()
+        # Recover safely only when the conflicting transaction actually persisted this session's Grievance
+        try:
+            recovered_session = verify_intake_session_ownership(db, request_id=request_id, actor=actor)
+            if recovered_session.grievance_id is not None:
+                recovered_grievance = db.get(Grievance, recovered_session.grievance_id)
+                if recovered_grievance is not None:
+                    state_values = read_authorized_checkpoint_state(
+                        db,
+                        compiled_graph=graph,
+                        request_id=request_id,
+                        actor=actor,
+                    )
+                    return _serialize_confirm_response(
+                        db,
+                        grievance=recovered_grievance,
+                        session_row=recovered_session,
+                        state=state_values,
+                        sla_model_path=app_settings.sla_model_path,
+                    )
+        except Exception:
+            pass
+        finally:
+            db.close()
+        restore_intake_session_status_if_locked(
+            db,
+            request_id=request_id,
+            lease_token=lease.lease_token,
+            expected_inflight_status="CONFIRMING",
+            restore_status=lease.prior_status,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent confirmation conflict occurred; no duplicate grievance was created.",
+        ) from exc
+    except Exception:
+        restore_intake_session_status_if_locked(
+            db,
+            request_id=request_id,
+            lease_token=lease.lease_token,
+            expected_inflight_status="CONFIRMING",
+            restore_status=lease.prior_status,
+        )
+        raise
