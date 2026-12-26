@@ -1,43 +1,76 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from '../App';
+import { AccessibilityProvider } from '../context/AccessibilityContext';
+import { AuthProvider } from '../context/AuthContext';
 import { LanguageProvider } from '../context/LanguageContext';
 import { ThemeProvider } from '../context/ThemeContext';
+
+function seedRoleToken(role: 'CITIZEN' | 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER') {
+  if (role === 'CITIZEN') {
+    window.sessionStorage.setItem(
+      'mastermind_citizen_auth',
+      JSON.stringify({ actorId: 'cit-test', sessionId: 'sess-test', accessToken: 'tok-cit' })
+    );
+  } else {
+    window.sessionStorage.setItem(`mastermind_role_auth_${role}`, `tok-${role}`);
+    window.sessionStorage.setItem(
+      `mastermind_role_meta_${role}`,
+      JSON.stringify({ role, actorId: `${role.toLowerCase()}_test` })
+    );
+  }
+}
 
 function renderAt(initialRoute = '/') {
   return render(
     <ThemeProvider>
-      <LanguageProvider>
-        <MemoryRouter initialEntries={[initialRoute]}>
-          <AppRoutes />
-        </MemoryRouter>
-      </LanguageProvider>
+      <AccessibilityProvider>
+        <LanguageProvider>
+          <AuthProvider>
+            <MemoryRouter initialEntries={[initialRoute]}>
+              <AppRoutes />
+            </MemoryRouter>
+          </AuthProvider>
+        </LanguageProvider>
+      </AccessibilityProvider>
     </ThemeProvider>
   );
 }
 
 describe('MASTERmind AI Frontend Foundation', () => {
+  const originalFetch = globalThis.fetch;
+
   beforeEach(() => {
     window.localStorage.clear();
+    window.sessionStorage.clear();
     document.documentElement.classList.remove('dark');
+    // Isolate unit tests from any live local backend so preview fixtures remain deterministic
+    globalThis.fetch = vi.fn(async () => {
+      throw new TypeError('Offline unit test environment');
+    }) as unknown as typeof fetch;
   });
 
-  it('defaults to Midnight dark mode and toggles between light and dark themes', () => {
-    renderAt('/');
-    expect(document.documentElement.classList.contains('dark')).toBe(true);
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
 
-    const toLightBtn = screen.getByRole('button', { name: /switch to light theme/i });
-    fireEvent.click(toLightBtn);
+  it('defaults to light theme and toggles between light and dark themes', () => {
+    renderAt('/submit');
     expect(document.documentElement.classList.contains('dark')).toBe(false);
 
     const toDarkBtn = screen.getByRole('button', { name: /switch to dark theme/i });
     fireEvent.click(toDarkBtn);
     expect(document.documentElement.classList.contains('dark')).toBe(true);
+
+    const toLightBtn = screen.getByRole('button', { name: /switch to light theme/i });
+    fireEvent.click(toLightBtn);
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
   });
 
   it('localizes UI across English, Marathi, and Hindi', () => {
-    renderAt('/');
+    renderAt('/submit');
     const selector = screen.getByLabelText(/language/i);
 
     fireEvent.change(selector, { target: { value: 'mr' } });
@@ -51,7 +84,7 @@ describe('MASTERmind AI Frontend Foundation', () => {
   });
 
   it('requires explicit citizen confirmation before creating a grievance from text intake', async () => {
-    renderAt('/');
+    renderAt('/submit');
 
     fireEvent.change(screen.getByLabelText(/describe your grievance/i), {
       target: { value: 'Utility disruption in Sample Block C since yesterday.' },
@@ -77,7 +110,7 @@ describe('MASTERmind AI Frontend Foundation', () => {
   });
 
   it('supports multilingual voice mode with an editable transcript', () => {
-    renderAt('/');
+    renderAt('/submit');
     fireEvent.click(screen.getByRole('tab', { name: /voice input/i }));
     fireEvent.click(screen.getByRole('button', { name: /simulate voice transcription/i }));
 
@@ -93,9 +126,10 @@ describe('MASTERmind AI Frontend Foundation', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /track your grievance/i })).toBeInTheDocument();
     });
-    expect(screen.getByText('GRV-PREVIEW-001')).toBeInTheDocument();
+    expect(screen.getAllByText('GRV-PREVIEW-001').length).toBeGreaterThan(0);
     trackView.unmount();
 
+    seedRoleToken('OFFICER');
     renderAt('/officer');
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /officer workbench/i })).toBeInTheDocument();
@@ -104,6 +138,7 @@ describe('MASTERmind AI Frontend Foundation', () => {
   });
 
   it('displays proactive pre-deadline SLA escalations in Supervisor Console', async () => {
+    seedRoleToken('SUPERVISOR');
     renderAt('/supervisor');
     await waitFor(() => {
       expect(
@@ -115,6 +150,7 @@ describe('MASTERmind AI Frontend Foundation', () => {
   });
 
   it('displays identity masking and AI auto-close block in Human Review Queue', async () => {
+    seedRoleToken('HUMAN_REVIEWER');
     renderAt('/reviewer');
     await waitFor(() => {
       expect(screen.getByText('GRV-PREVIEW-002')).toBeInTheDocument();

@@ -1,4 +1,4 @@
-import type { ActorType, BackendAuthMode, StaffRole } from '../types/grievance';
+import type { ActorIdentity, ActorType, BackendAuthMode, StaffRole } from '../types/grievance';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8000';
 const CITIZEN_AUTH_STORAGE_KEY = 'mastermind_citizen_auth';
@@ -138,6 +138,82 @@ export function getAnyCachedStaffSession(): StoredStaffSession | null {
     if (found) return found;
   }
   return null;
+}
+
+export function getCachedCitizenAuth(): StoredCitizenAuth | null {
+  const raw = safeReadSessionStorage(CITIZEN_AUTH_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as StoredCitizenAuth;
+    if (parsed.accessToken && parsed.actorId && parsed.sessionId) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export const CITIZEN_AUTH_CHANGED_EVENT = 'mastermind:citizen-auth-changed';
+
+export function getActiveStoredAuth(): { role: Exclude<ActorType, 'AI_SYSTEM'>; token: string; actorId: string; sessionId?: string | null; departmentId?: string | null } | null {
+  // Check staff sessions first, then citizen session (mutually exclusive on sign-in)
+  for (const role of ['SUPERVISOR', 'HUMAN_REVIEWER', 'OFFICER'] as StaffRole[]) {
+    const token = safeReadSessionStorage(`${ROLE_AUTH_STORAGE_PREFIX}${role}`);
+    if (token) {
+      const meta = getCachedStaffSession(role);
+      return {
+        role,
+        token,
+        actorId: meta?.actorId ?? role.toLowerCase(),
+        departmentId: meta?.departmentId ?? null,
+      };
+    }
+  }
+  const citizen = getCachedCitizenAuth();
+  if (citizen?.accessToken) {
+    return {
+      role: 'CITIZEN',
+      token: citizen.accessToken,
+      actorId: citizen.actorId,
+      sessionId: citizen.sessionId,
+    };
+  }
+  return null;
+}
+
+export function clearAllAuthSessions(): void {
+  safeWriteSessionStorage(CITIZEN_AUTH_STORAGE_KEY, null);
+  for (const r of ['OFFICER', 'SUPERVISOR', 'HUMAN_REVIEWER'] as StaffRole[]) {
+    safeWriteSessionStorage(`${ROLE_AUTH_STORAGE_PREFIX}${r}`, null);
+    safeWriteSessionStorage(`${ROLE_META_STORAGE_PREFIX}${r}`, null);
+  }
+  notifyWindowEvent(STAFF_AUTH_CHANGED_EVENT, null);
+  notifyWindowEvent(CITIZEN_AUTH_CHANGED_EVENT, null);
+}
+
+export async function getAuthenticatedActor(role: ActorType): Promise<ActorIdentity | null> {
+  let token: string | null = null;
+  if (role === 'CITIZEN') {
+    token = getCachedCitizenAuth()?.accessToken ?? null;
+  } else {
+    token = safeReadSessionStorage(`${ROLE_AUTH_STORAGE_PREFIX}${role}`);
+  }
+  if (!token) return null;
+  try {
+    const response = await fetch(`${getApiBaseUrl()}/api/auth/me`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (response.status === 401) {
+      clearRoleAuthToken(role);
+      return null;
+    }
+    if (!response.ok) return null;
+    return (await response.json()) as ActorIdentity;
+  } catch {
+    return null;
+  }
 }
 
 function notifyWindowEvent(name: string, detail?: unknown): void {

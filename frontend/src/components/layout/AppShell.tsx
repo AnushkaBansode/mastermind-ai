@@ -4,6 +4,7 @@ import {
   Activity,
   FilePlus2,
   Globe,
+  Home,
   KeyRound,
   LogOut,
   Menu,
@@ -66,7 +67,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, []);
 
   const citizenLinks = [
-    { to: '/', label: t.nav.citizenIntake, icon: FilePlus2 },
+    { to: '/', label: 'Home', icon: Home },
+    { to: '/submit', label: t.nav.citizenIntake, icon: FilePlus2 },
     { to: '/track', label: t.nav.trackComplaint, icon: SearchCheck },
   ];
 
@@ -102,10 +104,6 @@ export function AppShell({ children }: { children: ReactNode }) {
               <div className="flex items-center gap-2.5">
                 <span className="text-base font-bold tracking-tight text-[#0B1026] sm:text-lg dark:text-[#F5F3FF]">
                   {t.brand.name}
-                </span>
-                <span className="hidden items-center gap-1 rounded-full border border-[#818CF8]/40 bg-[#171B3D]/5 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-widest text-[#171B3D] sm:inline-flex dark:border-[#A78BFA]/40 dark:bg-[#171B3D] dark:text-[#A78BFA]">
-                  <DiamondStar className="h-2.5 w-2.5 text-[#818CF8] dark:text-[#A78BFA]" />
-                  HackFusion 4.0
                 </span>
               </div>
               <p className="hidden text-xs text-[#171B3D]/70 sm:block dark:text-[#D8DCEB]/75">

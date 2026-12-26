@@ -2,17 +2,38 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from '../App';
+import { AccessibilityProvider } from '../context/AccessibilityContext';
+import { AuthProvider } from '../context/AuthContext';
 import { LanguageProvider } from '../context/LanguageContext';
 import { ThemeProvider } from '../context/ThemeContext';
+
+function seedRole(role: 'CITIZEN' | 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER', actorId = 'test-actor') {
+  if (role === 'CITIZEN') {
+    window.sessionStorage.setItem(
+      'mastermind_citizen_auth',
+      JSON.stringify({ actorId, sessionId: 'sess-test', accessToken: 'tok-cit' })
+    );
+  } else {
+    window.sessionStorage.setItem(`mastermind_role_auth_${role}`, `jwt-${role}`);
+    window.sessionStorage.setItem(
+      `mastermind_role_meta_${role}`,
+      JSON.stringify({ role, actorId })
+    );
+  }
+}
 
 function renderAt(initialRoute = '/') {
   return render(
     <ThemeProvider>
-      <LanguageProvider>
-        <MemoryRouter initialEntries={[initialRoute]}>
-          <AppRoutes />
-        </MemoryRouter>
-      </LanguageProvider>
+      <AccessibilityProvider>
+        <LanguageProvider>
+          <AuthProvider>
+            <MemoryRouter initialEntries={[initialRoute]}>
+              <AppRoutes />
+            </MemoryRouter>
+          </AuthProvider>
+        </LanguageProvider>
+      </AccessibilityProvider>
     </ThemeProvider>
   );
 }
@@ -285,7 +306,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    renderAt('/');
+    renderAt('/submit');
 
     fireEvent.change(screen.getByLabelText(/describe your grievance/i), {
       target: { value: 'आमच्या road वर potholes आहेत.' },
@@ -410,7 +431,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const firstView = renderAt('/');
+    const firstView = renderAt('/submit');
     await waitFor(() => {
       expect(screen.getByText(/restored your active intake draft session/i)).toBeInTheDocument();
     });
@@ -430,7 +451,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     // Session expired 410 recovery path
     restoreMode = 'expired';
     window.sessionStorage.setItem('mastermind_active_intake_request_id', 'req-restore-99');
-    renderAt('/');
+    renderAt('/submit');
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/session expired/i);
     });
@@ -595,6 +616,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
+    seedRole('OFFICER');
     const officerView = renderAt('/officer');
     await waitFor(() => {
       expect(screen.getAllByText('GRV-2026-DB001').length).toBeGreaterThanOrEqual(2);
@@ -603,6 +625,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     expect(screen.queryByText(/frontend preview mode active/i)).not.toBeInTheDocument();
     officerView.unmount();
 
+    seedRole('SUPERVISOR');
     renderAt('/supervisor');
     await waitFor(() => {
       expect(screen.getAllByText('Public Works Department').length).toBeGreaterThanOrEqual(1);
@@ -840,6 +863,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     expect(screen.queryByText(/frontend preview mode active/i)).not.toBeInTheDocument();
     trackView.unmount();
 
+    seedRole('HUMAN_REVIEWER');
     renderAt('/reviewer');
     await waitFor(() => {
       expect(screen.getByText('GRV-2026-SENS01')).toBeInTheDocument();
@@ -945,20 +969,22 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    renderAt('/officer');
+    renderAt('/login');
 
-    // In production mode, StaffLoginModal opens automatically instead of calling /api/auth/token blindly
-    await waitFor(() => {
-      expect(screen.getByRole('dialog')).toBeInTheDocument();
-    });
+    // Expand staff sign-in form and authenticate via /api/auth/login
+    fireEvent.click(screen.getByRole('button', { name: /^sign in$/i }));
 
     fireEvent.change(screen.getByLabelText(/staff username/i), {
       target: { value: 'officer_nanded' },
     });
-    fireEvent.change(screen.getByLabelText(/password \/ passcode/i), {
+    fireEvent.change(screen.getByLabelText(/password/i), {
       target: { value: 'ProdSecret!123' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /verify & sign in/i }));
+    fireEvent.change(screen.getByLabelText(/assigned staff role/i), {
+      target: { value: 'OFFICER' },
+    });
+    const submitBtns = screen.getAllByRole('button', { name: /^sign in$/i });
+    fireEvent.click(submitBtns[submitBtns.length - 1]);
 
     await waitFor(() => {
       expect(screen.getAllByText('GRV-2026-PROD01').length).toBeGreaterThanOrEqual(1);
@@ -1107,7 +1133,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
 
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const intakeView = renderAt('/');
+    const intakeView = renderAt('/submit');
     fireEvent.click(screen.getByRole('tab', { name: /voice input/i }));
     const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
     const audioFile = new File(['WEBM'], 'marathi-voice.webm', { type: 'audio/webm' });
@@ -1121,6 +1147,7 @@ describe('Layer 3.9 Frontend Intake Workflow Integration', () => {
     expect(screen.getByText(/Ready for confirmation\./i)).toBeInTheDocument();
     intakeView.unmount();
 
+    seedRole('SUPERVISOR');
     renderAt('/supervisor');
     await waitFor(() => {
       expect(screen.getByText('SLA_ESCALATED')).toBeInTheDocument();

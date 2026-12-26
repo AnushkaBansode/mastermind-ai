@@ -3,7 +3,7 @@ import type { TranslationDictionary } from './en';
 export const hi: TranslationDictionary = {
   brand: {
     name: 'MASTERmind AI',
-    tagline: 'हर शिकायत की एक रणनीति. हर आवाज़ को समाधान का अधिकार.',
+    tagline: 'शिकायत से सत्यापित समाधान तक।',
     subtitle: 'एजेंटिक शिकायत निवारण पारिस्थितिकी तंत्र',
   },
   nav: {
@@ -20,9 +20,9 @@ export const hi: TranslationDictionary = {
     portalGroupAdmin: 'प्रशासन एवं निगरानी',
   },
   banners: {
-    demoPreviewTitle: 'फ्रंटएंड प्रिव्यू मोड सक्रिय है',
+    demoPreviewTitle: 'सेवा स्थिति',
     demoPreviewBody:
-      'FastAPI और आधिकारिक HackFusion CSV फ़ाइलें (data/raw/) जुड़ने तक स्पष्ट रूप से चिह्नित प्रिव्यू डेटा दिखाया जा रहा है। कोई भी आधिकारिक श्रेणी, विभाग, संवेदनशीलता या SLA नियम हार्डकोड नहीं किए गए हैं।',
+      'शिकायत श्रेणियां, रूटिंग और SLA नियम कनेक्टेड बैकएंड सेवा से गतिशील रूप से प्राप्त होते हैं।',
     simulatedChannelNote: 'सिम्युलेटेड सूचना चैनल (कोई वास्तविक SMS/ईमेल नहीं भेजा जाता)',
     aiRecommendationDisclaimer: 'AI अनुशंसा — अंतिम कानूनी निर्णय या सत्यापित तथ्य नहीं',
   },
