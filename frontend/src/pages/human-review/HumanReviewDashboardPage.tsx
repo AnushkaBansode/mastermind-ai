@@ -19,7 +19,13 @@ import {
 } from '../../services/apiClient';
 import { grievanceService } from '../../services/grievanceService';
 import type { HumanReviewTask } from '../../types/grievance';
-import { ConfidenceBadge, SensitiveLockBadge, StatusChip } from '../../components/common/StatusBadges';
+import {
+  ConfidenceBadge,
+  RiskBadge,
+  SensitiveLockBadge,
+  SlaStateBadge,
+  StatusChip,
+} from '../../components/common/StatusBadges';
 import {
   Breadcrumbs,
   ConfirmationModal,
@@ -338,6 +344,15 @@ export function HumanReviewDashboardPage() {
                             Review: {task.status}
                           </span>
                           {linkedStatus && <StatusChip status={linkedStatus} />}
+                          {task.linked_case?.sla_prediction && (
+                            <>
+                              <RiskBadge band={task.linked_case.sla_prediction.risk_band} />
+                              <SlaStateBadge
+                                remainingHours={task.linked_case.sla_prediction.remaining_hours}
+                                riskBand={task.linked_case.sla_prediction.risk_band}
+                              />
+                            </>
+                          )}
                         </div>
                         <h2 className="text-base font-bold text-[#0B1026] dark:text-[#F5F3FF]">
                           {task.category_label}

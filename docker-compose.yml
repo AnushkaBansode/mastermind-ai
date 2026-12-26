@@ -8,9 +8,11 @@ services:
       - .env
     environment:
       APP_ENV: ${APP_ENV:-production}
+      # Persisted ChromaDB store on named volume mastermind_chroma (/app/data/chroma)
       CHROMA_PERSIST_DIRECTORY: /app/data/chroma
       SLA_MODEL_PATH: /app/data/models/sla_breach_model_v1.joblib
       RUN_MIGRATIONS_ON_STARTUP: ${RUN_MIGRATIONS_ON_STARTUP:-false}
+      # Set AUTO_BUILD_LOCAL_ARTIFACTS=true on initial deploy when using an empty volume
       AUTO_BUILD_LOCAL_ARTIFACTS: ${AUTO_BUILD_LOCAL_ARTIFACTS:-false}
     ports:
       - "${BACKEND_PORT:-8000}:8000"

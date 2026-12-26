@@ -6,6 +6,11 @@ import { DashboardLayout } from './components/layout/DashboardLayout';
 import { NandedLandingPage } from './pages/public/NandedLandingPage';
 import { RegisterPage } from './pages/public/RegisterPage';
 import { ForgotPasswordPage } from './pages/public/ForgotPasswordPage';
+import { CitizenHelpPage } from './pages/public/CitizenHelpPage';
+import { GrievanceHelpPage } from './pages/public/GrievanceHelpPage';
+import { PrivacyPolicyPage } from './pages/public/PrivacyPolicyPage';
+import { TermsOfUsePage } from './pages/public/TermsOfUsePage';
+import { AccessibilityPage } from './pages/public/AccessibilityPage';
 import { CitizenIntakePage } from './pages/CitizenIntakePage';
 import { CitizenTrackingPage } from './pages/CitizenTrackingPage';
 import { CitizenDashboardPage } from './pages/citizen/CitizenDashboardPage';
@@ -35,6 +40,13 @@ export function AppRoutes() {
           <Route path="/" element={<NandedLandingPage />} />
           <Route path="/register" element={<RegisterPage />} />
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          <Route path="/help" element={<CitizenHelpPage />} />
+          <Route path="/faq" element={<CitizenHelpPage />} />
+          <Route path="/citizen-assistance" element={<CitizenHelpPage />} />
+          <Route path="/grievance-help" element={<GrievanceHelpPage />} />
+          <Route path="/privacy-policy" element={<PrivacyPolicyPage />} />
+          <Route path="/terms-of-use" element={<TermsOfUsePage />} />
+          <Route path="/accessibility" element={<AccessibilityPage />} />
 
           {/* Portal 1: Citizen Portal */}
           <Route

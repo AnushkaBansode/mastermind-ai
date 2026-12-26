@@ -1,7 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   Globe,
@@ -15,13 +16,20 @@ import { useLanguage } from '../../context/LanguageContext';
 import { useTheme } from '../../context/ThemeContext';
 import { NANDED_ASSETS } from '../../constants/nandedMedia';
 import {
+  PortalInfoModal,
+  type PortalInfoModalContent,
+} from '../../components/common/PortalInfoModal';
+import { BackendStatusIndicator } from '../../components/common/BackendStatusIndicator';
+import {
+  ApiError,
   canRoleAccessPortal,
   ensureCitizenAuthToken,
-  getBackendAuthMode,
+  getCitizenAuthKind,
   getExplicitStaffSession,
   getLoginHint,
   hasActiveCitizenSession,
   isDemoPreviewEnabled,
+  loginCitizenAccount,
   loginStaffAccount,
   PORTAL_ALLOWED_ROLES,
   saveLoginHint,
@@ -86,12 +94,50 @@ export function NandedLandingPage() {
   const [submitting, setSubmitting] = useState(false);
   const [citizenBusy, setCitizenBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [activeFeatureKey, setActiveFeatureKey] = useState<
+    'multilingual' | 'classification' | 'tracking' | 'multiAgent' | 'oversight' | 'sla' | null
+  >(null);
+
+  const activeFeatureModal = useMemo<PortalInfoModalContent | null>(() => {
+    if (!activeFeatureKey) return null;
+    const titleByKey = {
+      multilingual: t.landing.features.multilingualTitle,
+      classification: t.landing.features.classificationTitle,
+      tracking: t.landing.features.trackingTitle,
+      multiAgent: t.landing.features.multiAgentTitle,
+      oversight: t.landing.features.oversightTitle,
+      sla: t.landing.features.slaTitle,
+    } as const;
+    const statusByKey = {
+      multilingual: t.landing.features.detailStatusCitizenLabel,
+      classification: t.landing.features.detailStatusCitizenLabel,
+      tracking: t.landing.features.detailStatusSimulatedLabel,
+      multiAgent: t.landing.features.detailStatusCitizenLabel,
+      oversight: t.landing.features.detailStatusCitizenLabel,
+      sla: t.landing.features.detailStatusSyntheticLabel,
+    } as const;
+    const detail = t.landing.features.details[activeFeatureKey];
+    return {
+      title: titleByKey[activeFeatureKey],
+      statusBadge: statusByKey[activeFeatureKey],
+      summary: detail.summary,
+      sections: [
+        {
+          heading: t.landing.features.staffSectionLabel,
+          body: detail.staffWorkflow,
+        },
+        {
+          heading: t.landing.features.accuracySectionLabel,
+          body: detail.accuracyNote,
+        },
+      ],
+      ctaLabel: detail.ctaLabel,
+      ctaTo: detail.ctaTo,
+    };
+  }, [activeFeatureKey, t]);
 
   useEffect(() => {
     let active = true;
-    void getBackendAuthMode().then((mode) => {
-      if (active) setAuthMode(mode);
-    });
     void grievanceService
       .listDepartments()
       .then((rows) => {
@@ -103,8 +149,13 @@ export function NandedLandingPage() {
     };
   }, []);
 
+  const handleAuthModeDetected = useCallback((mode: BackendAuthMode) => {
+    setAuthMode(mode);
+  }, []);
+
   const currentStaff = getExplicitStaffSession();
   const currentCitizen = hasActiveCitizenSession();
+  const citizenAuthKind = currentCitizen ? getCitizenAuthKind() : null;
 
   const resolveAuthorizedDestination = (
     verifiedRole: StaffRole | 'CITIZEN',
@@ -151,17 +202,17 @@ export function NandedLandingPage() {
 
       if (authMode === 'unknown' && isDemoPreviewEnabled()) {
         try {
-          await ensureCitizenAuthToken(true);
+          await ensureCitizenAuthToken(true, language);
         } catch {
           startPreviewCitizenSession();
         }
       } else {
-        await ensureCitizenAuthToken(true);
+        await ensureCitizenAuthToken(true, language);
       }
       navigate(resolveAuthorizedDestination('CITIZEN'), { replace: true });
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to start verified citizen session.'
+        err instanceof Error ? err.message : t.landing.citizenSessionStartError
       );
     } finally {
       setCitizenBusy(false);
@@ -173,16 +224,43 @@ export function NandedLandingPage() {
     setErrorMessage(null);
 
     if (uiRole === 'CITIZEN') {
-      if (identifier.trim() || password) {
-        setErrorMessage(t.landing.citizenPasswordHonestError);
+      const cleanEmail = identifier.trim().toLowerCase();
+      if (!cleanEmail || !password) {
+        setErrorMessage(t.landing.citizenCredentialsRequired);
         return;
       }
-      await handleCitizenSessionStart();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        setErrorMessage(t.landing.citizenInvalidEmailError);
+        return;
+      }
+
+      setSubmitting(true);
+      try {
+        if (rememberMe) {
+          saveLoginHint({ identifier: cleanEmail, uiRole: 'CITIZEN' });
+        } else {
+          saveLoginHint(null);
+        }
+
+        await loginCitizenAccount({
+          email: cleanEmail,
+          password,
+          languageHint: language,
+        });
+        setPassword('');
+        navigate(resolveAuthorizedDestination('CITIZEN'), { replace: true });
+      } catch (err) {
+        setErrorMessage(
+          err instanceof ApiError || err instanceof Error ? err.message : t.landing.authFailedError
+        );
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
 
     if (!identifier.trim() || !password) {
-      setErrorMessage('Actor ID / Email and password are required.');
+      setErrorMessage(t.landing.staffCredentialsRequired);
       return;
     }
 
@@ -208,13 +286,16 @@ export function NandedLandingPage() {
         role: mappedRole,
         username: identifier.trim(),
         password,
-        departmentId: uiRole === 'DEPARTMENT_OFFICER' && departmentId ? departmentId : null,
+        departmentId:
+          (uiRole === 'DEPARTMENT_OFFICER' || uiRole === 'DEPARTMENT_SUPERVISOR') && departmentId
+            ? departmentId
+            : null,
         preferredPortal,
       });
       setPassword('');
       navigate(resolveAuthorizedDestination(verified.role, preferredPortal), { replace: true });
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Authentication failed.');
+      setErrorMessage(err instanceof Error ? err.message : t.landing.authFailedError);
     } finally {
       setSubmitting(false);
     }
@@ -344,6 +425,8 @@ export function NandedLandingPage() {
                 “{t.brand.tagline}”
               </p>
             </div>
+
+            <BackendStatusIndicator onAuthModeDetected={handleAuthModeDetected} />
           </div>
 
           {/* Right 5 Cols: Premium Glassmorphism Portal Sign-In Card */}
@@ -362,14 +445,16 @@ export function NandedLandingPage() {
                   <span className="font-medium text-emerald-200">
                     {currentStaff
                       ? `${currentStaff.role} (${currentStaff.actorId})`
-                      : 'Active Verified Citizen Session'}
+                      : citizenAuthKind === 'registered'
+                        ? t.landing.activeRegisteredCitizenLabel
+                        : t.landing.activeCitizenSessionLabel}
                   </span>
                   <button
                     type="button"
                     onClick={handleContinueExisting}
                     className="rounded-lg bg-emerald-500 px-3.5 py-1.5 text-sm font-bold text-[#0B1026] hover:bg-emerald-400"
                   >
-                    Enter Portal →
+                    {t.landing.enterPortalBtn}
                   </button>
                 </div>
               )}
@@ -408,7 +493,7 @@ export function NandedLandingPage() {
                   </select>
                 </div>
 
-                {uiRole === 'DEPARTMENT_OFFICER' && (
+                {(uiRole === 'DEPARTMENT_OFFICER' || uiRole === 'DEPARTMENT_SUPERVISOR') && (
                   <div>
                     <label
                       htmlFor="landing-dept-select"
@@ -587,6 +672,7 @@ export function NandedLandingPage() {
           <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {[
               {
+                key: 'multilingual' as const,
                 icon: <MultilingualAccessIcon className="h-7 w-7" />,
                 title: t.landing.features.multilingualTitle,
                 description: t.landing.features.multilingualDesc,
@@ -594,6 +680,7 @@ export function NandedLandingPage() {
                   'border-[#38BDF8]/40 bg-gradient-to-br from-[#0F2747]/95 via-[#131C44]/95 to-[#1A1A48]/95 shadow-[0_0_20px_rgba(34,211,238,0.18)] group-hover:border-[#22D3EE]/70 group-hover:shadow-[0_0_26px_rgba(34,211,238,0.34)]',
               },
               {
+                key: 'classification' as const,
                 icon: <IntelligentClassificationIcon className="h-7 w-7" />,
                 title: t.landing.features.classificationTitle,
                 description: t.landing.features.classificationDesc,
@@ -601,6 +688,7 @@ export function NandedLandingPage() {
                   'border-[#60A5FA]/40 bg-gradient-to-br from-[#14234D]/95 via-[#151A44]/95 to-[#23194D]/95 shadow-[0_0_20px_rgba(96,165,250,0.18)] group-hover:border-[#60A5FA]/70 group-hover:shadow-[0_0_26px_rgba(129,140,248,0.34)]',
               },
               {
+                key: 'tracking' as const,
                 icon: <TransparentTrackingIcon className="h-7 w-7" />,
                 title: t.landing.features.trackingTitle,
                 description: t.landing.features.trackingDesc,
@@ -608,6 +696,7 @@ export function NandedLandingPage() {
                   'border-[#38BDF8]/40 bg-gradient-to-br from-[#11244A]/95 via-[#151C46]/95 to-[#1D1B4D]/95 shadow-[0_0_20px_rgba(56,189,248,0.18)] group-hover:border-[#7DD3FC]/70 group-hover:shadow-[0_0_26px_rgba(56,189,248,0.32)]',
               },
               {
+                key: 'multiAgent' as const,
                 icon: <MultiAgentCoordinationIcon className="h-7 w-7" />,
                 title: t.landing.features.multiAgentTitle,
                 description: t.landing.features.multiAgentDesc,
@@ -615,6 +704,7 @@ export function NandedLandingPage() {
                   'border-[#818CF8]/45 bg-gradient-to-br from-[#17204D]/95 via-[#1A1846]/95 to-[#271B54]/95 shadow-[0_0_20px_rgba(129,140,248,0.2)] group-hover:border-[#A78BFA]/75 group-hover:shadow-[0_0_26px_rgba(167,139,250,0.35)]',
               },
               {
+                key: 'oversight' as const,
                 icon: <HumanOversightShieldIcon className="h-7 w-7" />,
                 title: t.landing.features.oversightTitle,
                 description: t.landing.features.oversightDesc,
@@ -622,6 +712,7 @@ export function NandedLandingPage() {
                   'border-[#60A5FA]/40 bg-gradient-to-br from-[#13254B]/95 via-[#161B44]/95 to-[#221A4C]/95 shadow-[0_0_20px_rgba(96,165,250,0.18)] group-hover:border-[#7DD3FC]/70 group-hover:shadow-[0_0_26px_rgba(96,165,250,0.32)]',
               },
               {
+                key: 'sla' as const,
                 icon: <ProactiveSlaClockIcon className="h-7 w-7" />,
                 title: t.landing.features.slaTitle,
                 description: t.landing.features.slaDesc,
@@ -630,7 +721,7 @@ export function NandedLandingPage() {
               },
             ].map((item) => (
               <article
-                key={item.title}
+                key={item.key}
                 className="group flex h-full flex-col gap-4 rounded-2xl border border-[#A78BFA]/35 bg-gradient-to-br from-[#1B224B]/74 via-[#141A3D]/70 to-[#0D1330]/78 p-6 shadow-[0_14px_34px_-14px_rgba(5,8,24,0.82)] ring-1 ring-inset ring-white/10 backdrop-blur-md transition duration-200 hover:-translate-y-0.5 hover:border-[#7DD3FC]/55 hover:from-[#222B5C]/84 hover:to-[#131A40]/86 hover:shadow-[0_20px_42px_-16px_rgba(56,189,248,0.24)]"
               >
                 <div className="flex items-center gap-4">
@@ -643,14 +734,29 @@ export function NandedLandingPage() {
                     {item.title}
                   </h3>
                 </div>
-                <p className="text-sm leading-relaxed text-[#E2E8F0]/90">
+                <p className="flex-1 text-sm leading-relaxed text-[#E2E8F0]/90">
                   {item.description}
                 </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveFeatureKey(item.key)}
+                  aria-label={`${item.title} — ${t.landing.features.learnMoreLabel}`}
+                  className="mt-1 inline-flex items-center gap-1 self-start text-xs font-bold tracking-wide text-[#F3D299] transition hover:text-white focus-visible:outline-2 focus-visible:outline-[#F3D299]"
+                >
+                  <span>{t.landing.features.learnMoreLabel}</span>
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
               </article>
             ))}
           </div>
         </div>
       </section>
+
+      <PortalInfoModal
+        content={activeFeatureModal}
+        closeLabel={t.footer.closeDialog}
+        onClose={() => setActiveFeatureKey(null)}
+      />
 
       <LandingGovFooter />
     </div>

@@ -1,11 +1,13 @@
 from datetime import datetime, timezone
 import json
+import threading
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
 from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.agents.intake_state import (
     SupportedLanguage,
@@ -78,6 +80,7 @@ ALLOWED_AUDIO_MIME_TYPES: frozenset[str] = frozenset(
 )
 
 router = APIRouter(prefix="/api/intake", tags=["intake"])
+_INTAKE_GRAPH_CACHE_LOCK = threading.Lock()
 
 
 def get_checkpoint_manager(request: Request) -> CheckpointManager:
@@ -93,10 +96,18 @@ def get_checkpoint_manager(request: Request) -> CheckpointManager:
 
 
 def get_intake_graph(
+    request: Request,
     manager: CheckpointManager = Depends(get_checkpoint_manager),
 ):
-    """Build the compiled LangGraph intake workflow using the active checkpointer."""
-    return build_intake_graph(manager.get_checkpointer())
+    """Return the cached compiled LangGraph intake workflow for this app and active checkpointer."""
+    with _INTAKE_GRAPH_CACHE_LOCK:
+        checkpointer = manager.get_checkpointer()
+        cached = getattr(request.app.state, "_cached_intake_graph", None)
+        if cached is not None and cached[0] is checkpointer:
+            return cached[1]
+        compiled = build_intake_graph(checkpointer)
+        request.app.state._cached_intake_graph = (checkpointer, compiled)
+        return compiled
 
 
 def get_intake_llm_client() -> GeminiStructuredClient | None:
@@ -280,6 +291,7 @@ def _serialize_confirm_response(
     session_row: IntakeSession,
     state: dict[str, Any],
     trace_url: str | None = None,
+    sla_model_path: str | None = None,
 ) -> IntakeConfirmResponse:
     category = db.get(CategoryMaster, grievance.category_id) if grievance.category_id else None
     department = db.get(Department, grievance.department_id) if grievance.department_id else None
@@ -406,6 +418,7 @@ def _serialize_confirm_response(
             build_sla_prediction_payload_for_grievance(
                 db,
                 grievance=grievance,
+                model_path=sla_model_path,
             )
             or dict(state.get("sla_prediction") or {})
         ),
@@ -576,6 +589,70 @@ def start_text_intake(
     )
 
 
+def _execute_voice_intake_sync(
+    *,
+    raw_bytes: bytes,
+    base_mime: str,
+    cleaned_override: str,
+    language_hint: SupportedLanguage,
+    sensitive_hint: bool,
+    allow_external_transcription: bool,
+    actor: ActorContext,
+    db: Session,
+    graph: Any,
+    llm_client: GeminiStructuredClient | None,
+    app_settings: Settings,
+    trace_manager: LangSmithTraceManager,
+) -> IntakeDraftResponse:
+    """Run blocking speech-to-text and LangGraph intake workflow safely on a worker thread."""
+    resolved_transcript = cleaned_override
+    effective_lang: SupportedLanguage = language_hint
+    try:
+        if not resolved_transcript:
+            if sensitive_hint or not allow_external_transcription:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=(
+                        "External speech transcription is disabled for sensitive or restricted audio. "
+                        "Please provide or edit the transcript text manually."
+                    ),
+                )
+            active_client = llm_client or GeminiStructuredClient(app_settings=app_settings)
+            try:
+                stt_result = active_client.transcribe_audio(
+                    audio_bytes=raw_bytes,
+                    mime_type=base_mime,
+                    language_hint=language_hint,
+                    allow_external=True,
+                )
+                resolved_transcript = stt_result.transcript.strip()
+                if stt_result.detected_language in ("en", "mr", "hi"):
+                    effective_lang = stt_result.detected_language  # type: ignore[assignment]
+            except (GeminiUnavailableError, GeminiInvocationError, GeminiMalformedResponseError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=(
+                        "Automated speech transcription is unavailable right now. "
+                        "Please enter or edit your complaint transcript manually."
+                    ),
+                ) from exc
+    finally:
+        raw_bytes = b""
+
+    return _run_intake_workflow(
+        raw_text=resolved_transcript,
+        language_hint=effective_lang,
+        intake_mode="voice",
+        transcript=resolved_transcript,
+        actor=actor,
+        db=db,
+        graph=graph,
+        llm_client=llm_client,
+        app_settings=app_settings,
+        trace_manager=trace_manager,
+    )
+
+
 @router.post("/voice", response_model=IntakeDraftResponse)
 async def start_voice_intake(
     audio_file: UploadFile | None = File(default=None),
@@ -622,53 +699,24 @@ async def start_voice_intake(
             detail="Provide either a valid audio file or an editable transcript.",
         )
 
-    resolved_transcript = cleaned_override
-    effective_lang: SupportedLanguage = language_hint
-    if not resolved_transcript:
-        if sensitive_hint or not allow_external_transcription:
-            del raw_bytes
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=(
-                    "External speech transcription is disabled for sensitive or restricted audio. "
-                    "Please provide or edit the transcript text manually."
-                ),
-            )
-        active_client = llm_client or GeminiStructuredClient(app_settings=app_settings)
-        try:
-            stt_result = active_client.transcribe_audio(
-                audio_bytes=raw_bytes,
-                mime_type=base_mime,
-                language_hint=language_hint,
-                allow_external=True,
-            )
-            resolved_transcript = stt_result.transcript.strip()
-            if stt_result.detected_language in ("en", "mr", "hi"):
-                effective_lang = stt_result.detected_language  # type: ignore[assignment]
-        except (GeminiUnavailableError, GeminiInvocationError, GeminiMalformedResponseError, ValueError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=(
-                    "Automated speech transcription is unavailable right now. "
-                    "Please enter or edit your complaint transcript manually."
-                ),
-            ) from exc
-        finally:
-            raw_bytes = b""
-
-    del raw_bytes
-    return _run_intake_workflow(
-        raw_text=resolved_transcript,
-        language_hint=effective_lang,
-        intake_mode="voice",
-        transcript=resolved_transcript,
-        actor=actor,
-        db=db,
-        graph=graph,
-        llm_client=llm_client,
-        app_settings=app_settings,
-        trace_manager=trace_manager,
-    )
+    try:
+        return await run_in_threadpool(
+            _execute_voice_intake_sync,
+            raw_bytes=raw_bytes,
+            base_mime=base_mime,
+            cleaned_override=cleaned_override,
+            language_hint=language_hint,
+            sensitive_hint=sensitive_hint,
+            allow_external_transcription=allow_external_transcription,
+            actor=actor,
+            db=db,
+            graph=graph,
+            llm_client=llm_client,
+            app_settings=app_settings,
+            trace_manager=trace_manager,
+        )
+    finally:
+        del raw_bytes
 
 
 @router.post("/sessions", response_model=IntakeDraftResponse, status_code=status.HTTP_201_CREATED)
@@ -828,6 +876,7 @@ def confirm_intake_submission(
                 grievance=existing,
                 session_row=session_row,
                 state=state_values,
+                sla_model_path=app_settings.sla_model_path,
             )
 
     # Idempotent replay guard 2: caller-supplied Idempotency-Key matching this session's grievance
@@ -850,6 +899,7 @@ def confirm_intake_submission(
                 grievance=by_idem,
                 session_row=session_row,
                 state=state_values,
+                sla_model_path=app_settings.sla_model_path,
             )
 
     draft_dict = payload.draft.model_dump() if payload.draft is not None else {}
@@ -945,4 +995,5 @@ def confirm_intake_submission(
         session_row=session_row,
         state=state_values,
         trace_url=trace_url,
+        sla_model_path=app_settings.sla_model_path,
     )

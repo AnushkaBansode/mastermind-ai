@@ -58,9 +58,14 @@ export function SlaRiskCard({ prediction }: { prediction: SlaPrediction }) {
           <p className="mt-0.5 font-semibold text-[#0B1026] dark:text-[#F5F3FF]">{remainingLabel}</p>
         </div>
         <div className="midnights-subcard rounded-xl p-3">
-          <span className="text-[#171B3D]/65 dark:text-[#D8DCEB]/75">Breach Probability</span>
+          <span className="text-[#171B3D]/65 dark:text-[#D8DCEB]/75">
+            Estimated Breach Risk (ML)
+          </span>
           <p className="mt-0.5 font-semibold text-[#0B1026] dark:text-[#A78BFA]">
             {Math.round(prediction.predicted_risk * 100)}%
+          </p>
+          <p className="mt-0.5 text-[10px] text-[#171B3D]/65 dark:text-[#D8DCEB]/70">
+            {isOverdue ? 'Deadline elapsed — SLA breached' : 'ML estimate only — not a confirmed breach'}
           </p>
         </div>
         <div className="midnights-subcard col-span-2 rounded-xl p-3 sm:col-span-1">

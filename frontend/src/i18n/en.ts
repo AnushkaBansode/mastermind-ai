@@ -1,3 +1,7 @@
+import { citizenHelpEn } from './citizenHelpEn';
+import { grievanceHelpEn } from './grievanceHelpEn';
+import { legalInfoEn } from './legalInfoEn';
+
 export const en = {
   brand: {
     name: 'MASTERmind AI',
@@ -508,10 +512,88 @@ export const en = {
       slaTitle: 'Proactive SLA Monitoring',
       slaDesc:
         'Monitor resolution deadlines and identify grievances requiring timely escalation.',
+      learnMoreLabel: 'Explore details',
+      detailStatusCitizenLabel: 'Implemented (Citizen & Staff)',
+      detailStatusSimulatedLabel: 'Simulated Alerts · No External SMS/Email',
+      detailStatusSyntheticLabel: 'Implemented (Synthetic ML Baseline)',
+      citizenSectionLabel: 'How Citizens Benefit',
+      staffSectionLabel: 'Government Staff Workflow',
+      accuracySectionLabel: 'Actual Implementation Status',
+      details: {
+        multilingual: {
+          summary:
+            'Citizens can submit grievances in Marathi, Hindi, English, or code-mixed text and voice recordings. Spoken input is transcribed for review and structured field extraction, with explicit citizen confirmation required before creating a grievance.',
+          staffWorkflow:
+            'Intake Officers receive both the normalized grievance record and language metadata, while sensitive complaints apply PII shielding and trace isolation before external LLM processing.',
+          accuracyNote:
+            'Implemented: Multilingual text/voice intake and instant anonymous citizen sessions work now. Citizen account registration and password recovery endpoints exist, while automated email/OTP delivery awaits external SMTP configuration.',
+          ctaLabel: 'Open Grievance Intake',
+          ctaTo: '/citizen/register-grievance',
+        },
+        classification: {
+          summary:
+            'Submitted grievances are analyzed to extract issue type, urgency, and Nanded location details and mapped strictly to the 30 official categories and 20 departments stored in PostgreSQL.',
+          staffWorkflow:
+            'Department Officers and Department Supervisors receive pre-validated routing plus RAG historical precedents retrieved locally from ChromaDB as advisory context only.',
+          accuracyNote:
+            'Implemented: Deterministic Category Master rules override AI suggestions whenever confidence falls below threshold or a category is unresolved.',
+          ctaLabel: 'Track a Grievance',
+          ctaTo: '/citizen/track-grievance',
+        },
+        tracking: {
+          summary:
+            'Every confirmed grievance receives a public reference ID (`GRV-...`), timeline of status transitions, SLA deadline countdown, plain-language AI rationale, and linked duplicate incident group when applicable.',
+          staffWorkflow:
+            'Officers, Supervisors, and Administrators inspect full duplicate incident clusters, case timelines, and audit trails while citizens see strictly their own scoped records.',
+          accuracyNote:
+            'Implemented for tracking and incident linking. Partial/Simulated: In-portal notifications use a [SIMULATED] sink with no live SMS/WhatsApp/email delivery. Evidence attachments and feedback appeals endpoints are not enabled yet.',
+          ctaLabel: 'Go to Grievance Tracking',
+          ctaTo: '/citizen/track-grievance',
+        },
+        multiAgent: {
+          summary:
+            'Specialised LangGraph agents handle language understanding, extraction, citizen clarification, classification, policy checks, RAG precedent matching, duplicate linking, and SLA risk estimation through shared encrypted PostgreSQL checkpoints.',
+          staffWorkflow:
+            'Authorized officers and reviewers can inspect structured node decisions, policy rules, and audit logs instead of opaque chat replies.',
+          accuracyNote:
+            'Implemented: End-to-end LangGraph orchestration runs against FastAPI + PostgreSQL; optional external LangSmith tracing is sanitized and disabled when sensitive redaction cannot be guaranteed.',
+          ctaLabel: 'Start Citizen Session',
+          ctaTo: '/citizen/dashboard',
+        },
+        oversight: {
+          summary:
+            'Sensitive, identity-hiding, and low-confidence complaints are never auto-resolved or auto-closed by AI. Confidential text is masked from unauthorized views.',
+          staffWorkflow:
+            'Authorized HUMAN_REVIEWER and SUPERVISOR roles review masked/unmasked evidence in the Human Review Queue and record mandatory approval before any resolution or closure.',
+          accuracyNote:
+            'Implemented and enforced at the FastAPI RBAC and policy layer; AI_SYSTEM and ordinary officers receive API blocks until human approval is logged.',
+          ctaLabel: 'View Citizen Privacy Safeguards',
+          ctaTo: '/citizen/register-grievance',
+        },
+        sla: {
+          summary:
+            'Each grievance receives an SLA due date from Category Master rules and an AI breach-risk band, surfacing overdue or high-risk complaints before deadlines expire.',
+          staffWorkflow:
+            'Department Officers see countdown alerts, Department Supervisors monitor taluka/departmental queues, and the District Collector Console triggers proactive SLA escalation sweeps and acknowledges alerts.',
+          accuracyNote:
+            'Implemented: ML SLA model runs locally using scikit-learn trained on 800 synthetic historical records (not real-world accuracy benchmarks); escalation alerts are logged inside the portal [SIMULATED] notification sink.',
+          ctaLabel: 'Check SLA Tracking',
+          ctaTo: '/citizen/track-grievance',
+        },
+      },
     },
     identityStrip: ['Godavari River', 'Hazur Sahib', 'Nanded District', 'Maharashtra'],
     devPreviewBadge: 'Development Auth Mode Active (/api/auth/token permitted)',
     prodAuthBadge: 'Production Auth Mode (Verified Credentials Required)',
+    activeCitizenSessionLabel: 'Active Verified Citizen Session',
+    activeRegisteredCitizenLabel: 'Signed in as Registered Citizen',
+    enterPortalBtn: 'Enter Portal →',
+    citizenSessionStartError: 'Unable to start verified citizen session.',
+    citizenCredentialsRequired:
+      'Email address and password are required to sign in, or use "Continue as Citizen".',
+    citizenInvalidEmailError: 'Please enter a valid email address.',
+    staffCredentialsRequired: 'Actor ID / Email and password are required.',
+    authFailedError: 'Authentication failed.',
   },
   register: {
     title: 'Citizen Account Registration',
@@ -530,6 +612,21 @@ export const en = {
     backendPendingNotice:
       'Honest Integration Status: The backend citizen registration endpoint (/api/auth/register) is not configured yet. No account was created locally. Use "Continue as Verified Citizen Session" to file and track grievances immediately.',
     backToLogin: 'Back to Sign-In',
+    missingRequiredError: 'Full name (min 2 characters) and email address are required.',
+    invalidEmailError: 'Please enter a valid email address.',
+    invalidMobileError: 'Please enter a valid 10-digit mobile number.',
+    weakPasswordError:
+      'Password must be at least 8 characters and include uppercase, lowercase, and numeric characters.',
+    passwordMismatchError: 'Password and confirm password do not match.',
+    consentRequiredError: 'Consent to privacy safeguards is required before submitting.',
+    duplicateEmailError: 'An account with this email address is already registered. Please sign in instead.',
+    networkError: 'Unable to reach the registration service right now. Please try again or continue as a citizen.',
+    successHeading: 'Citizen Account Registered',
+    actorIdLabel: 'Citizen Actor ID',
+    verificationStatusLabel: 'Account Verification Status',
+    verificationPendingNotice:
+      'Verification Status: Pending Verification (no automated email/OTP provider is configured yet). Password login requires account verification; you can still start an instant citizen session below to submit or track grievances.',
+    proceedToLoginBtn: 'Go to Citizen Sign-In',
   },
   forgotPassword: {
     title: 'Password Recovery Request',
@@ -537,6 +634,26 @@ export const en = {
     submitBtn: 'Request Password Reset',
     backendPendingNotice:
       'Honest Integration Status: Backend password reset (/api/auth/forgot-password) is not yet available. Contact your Nanded District IT Administrator for staff credential resets, or start an anonymous verified Citizen Session.',
+    missingEmailError: 'Please enter your registered citizen email address.',
+    invalidEmailError: 'Please enter a valid email address.',
+    staffResetBlockedNotice:
+      'Staff passwords (Officer, Supervisor, Human Reviewer, Collector) cannot be reset here. Contact your Nanded District IT Administrator.',
+    networkError: 'Unable to reach the password recovery service right now. Please try again later.',
+    deliveryPendingNote:
+      'Automated SMTP email delivery is not configured on this server yet, so no reset email was dispatched externally.',
+    haveTokenToggle: 'Already have a reset token? Reset Password',
+    backToRequestToggle: 'Request a new reset link instead',
+    tokenLabel: 'Password Reset Token',
+    tokenPlaceholder: 'Paste your single-use password reset token',
+    newPasswordLabel: 'New Password (min 8 chars)',
+    confirmPasswordLabel: 'Confirm New Password',
+    confirmResetBtn: 'Confirm Password Reset',
+    missingTokenError: 'A valid password reset token is required.',
+    weakPasswordError:
+      'New password must be at least 8 characters and include uppercase, lowercase, and numeric characters.',
+    passwordMismatchError: 'New password and confirm password do not match.',
+    resetSuccessTitle: 'Password Updated',
+    goToLoginBtn: 'Go to Citizen Sign-In',
   },
   portalHeroes: {
     citizenHeading: 'Your Voice. Your Nanded. Your Right to Be Heard.',
@@ -585,7 +702,7 @@ export const en = {
     },
     policyLinks: {
       privacy: 'Privacy Policy',
-      terms: 'Terms and Conditions',
+      terms: 'Terms of Use',
       accessibility: 'Accessibility Statement',
       disclaimer: 'Disclaimer',
       websiteInfo: 'Website Information',
@@ -602,6 +719,63 @@ export const en = {
     disclaimerText:
       'Disclaimer: Prototype intelligent grievance redressal software built for Nanded District civic workflows. Not an officially deployed government portal or government-authorised municipal service.',
     closeDialog: 'Close Information',
+    topicBodies: {
+      mission:
+        'Built around transparent multilingual intake, deterministic policy enforcement, proactive SLA escalation, and accountable departmental resolution for Nanded District workflows.',
+      howItWorks:
+        '1. Sign in via a verified session and describe the issue by text or voice (Marathi, Hindi, English, or code-mixed). 2. Review extracted fields, answer optional clarification prompts, and explicitly confirm submission. 3. The multi-agent backend assigns an eligible department, predicts SLA risk, links duplicate incidents without merging individual tickets, and routes sensitive or uncertain cases to Human Review.',
+      aiManagement:
+        'Specialized intake, extraction, clarification, classification, RAG precedent retrieval, duplicate detection, and SLA prediction work through shared PostgreSQL workflow state. Every automated decision includes inspectable structured rationale and supporting evidence rather than opaque chatbot answers.',
+      humanOversight:
+        'Deterministic backend policy rules require authorized HUMAN_REVIEWER / SUPERVISOR approval before sensitive, identity-hiding, or low-confidence grievances can be resolved or closed. AI_SYSTEM and ordinary officers are blocked at the API layer from closing protected cases autonomously.',
+      classification:
+        'Complaint categories and responsible departments are validated strictly against the 30-category official Category Master and 20-department directory stored in PostgreSQL. Low-confidence predictions remain unresolved until reviewed by authorized personnel.',
+      privacy:
+        'PII redaction protects complainant details before external LLM calls where enabled, and sensitive or identity-hiding grievances are isolated from external tracing. Citizens only access their own scoped session grievances and never view internal AI execution traces or confidential officer remarks.',
+      terms:
+        'Access to Officer, Department, Human Review, and Collector portals requires backend-verified authentication tokens and role authorization. Every status change and human review action requires structured reasoning recorded in immutable audit logs.',
+      accessibility:
+        'Designed with semantic HTML landmarks, keyboard-focusable controls, reduced-motion support, dark/light contrast compliance, and full English, Marathi (Unicode Devanagari), and Hindi localization.',
+      websiteInfo:
+        'React + TypeScript frontend integrated with a FastAPI, LangGraph, and PostgreSQL backend architecture for Nanded District civic redressal workflows.',
+      helpSupport:
+        'Citizens can begin filing or tracking grievances right away using the Continue as Citizen option in the Sign-In card, or review account onboarding and credential recovery guidance on the Registration and Forgot Password pages.',
+      faq:
+        'Q: Which languages are supported? English, Marathi, Hindi, and code-mixed complaints via text or voice. Q: How do citizens access the portal? Either immediately via Continue as Citizen, or by creating an email account (verification & reset email dispatch await external SMTP configuration). Q: Are sensitive cases resolved automatically? Never; deterministic policy locks require authorized human reviewer approval.',
+      portalOverviewSummary:
+        'MASTERmind AI is a prototype intelligent grievance redressal platform built for Nanded District workflows. It connects citizens and municipal/district staff across five role-based portals (Citizen, Officer, Department, Human Review, and District Collector). Not an officially deployed government service.',
+      portalOverviewObjectivesHeading: 'Purpose & Citizen Journey',
+      portalOverviewObjectivesBody:
+        'Designed to replace opaque manual routing with transparent, accountable resolution: citizens submit Marathi, Hindi, or English complaints (text or voice), review AI-extracted fields before explicit confirmation, track public reference IDs, and view plain-language routing reasons.',
+      portalOverviewAiHeading: 'Multi-Agent AI, Policy & SLA Oversight',
+      portalOverviewAiBody:
+        'A coordinated LangGraph workflow validates categories against 30 official categories and 20 departments, links duplicate incidents without deleting individual complaints, estimates SLA breach risk, and locks sensitive or low-confidence cases for mandatory Human Reviewer approval.',
+      portalOverviewStaffHeading: 'Government Staff Workflows & Implementation Honesty',
+      portalOverviewStaffBody:
+        'Staff portals enforce server-verified RBAC, department pinning, and immutable audit logs. Fully Implemented: intake, LangGraph orchestration, PostgreSQL persistence, RAG precedents, duplicate linking, human review locks, and SLA monitoring. Simulated / Pending External Config: notification channel ([SIMULATED] sink; no live SMS/email/WhatsApp) and SMTP email verification/password-reset delivery. Not Yet Enabled: file attachment storage and citizen feedback appeals.',
+    },
+  },
+  citizenHelp: citizenHelpEn,
+  grievanceHelp: grievanceHelpEn,
+  legalInfo: legalInfoEn,
+  healthStatus: {
+    regionLabel: 'System service status',
+    checkingTitle: 'Checking System Status',
+    checkingDesc: 'Verifying connection to MASTERmind AI backend services.',
+    operationalTitle: 'All Systems Operational',
+    operationalReadinessDesc: 'Backend API, database, and required portal services are reachable and healthy.',
+    operationalLivenessDesc: 'Backend service is reachable and database connectivity responded normally.',
+    degradedTitle: 'Service Degraded',
+    degradedDesc: 'Core portal services are reachable, while some advisory or background services are temporarily limited.',
+    unavailableTitle: 'Service Unavailable',
+    unavailableDesc: 'Backend services could not be reached or critical dependencies are unavailable. Some portal actions may fail.',
+    lastCheckedLabel: 'Last checked',
+    lastOperationalLabel: 'Last healthy check',
+    neverChecked: 'Not yet verified',
+    retryBtn: 'Check Again',
+    checkingBtn: 'Checking...',
+    detailsToggleShow: 'Service details',
+    detailsToggleHide: 'Hide details',
   },
 };
 

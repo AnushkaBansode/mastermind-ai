@@ -38,7 +38,7 @@ export function DepartmentDashboardPage() {
 
   const officerSession = getCachedStaffSession('OFFICER');
   const supervisorSession = getCachedStaffSession('SUPERVISOR');
-  const lockedDeptId = !supervisorSession && officerSession?.departmentId ? officerSession.departmentId : null;
+  const lockedDeptId = supervisorSession?.departmentId || officerSession?.departmentId || null;
 
   const load = async () => {
     setLoading(true);

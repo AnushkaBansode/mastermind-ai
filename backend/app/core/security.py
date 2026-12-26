@@ -4,14 +4,19 @@ import hmac
 import json
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from app.core.config import Settings, settings
+from app.db.models import CitizenAccount, CitizenPasswordResetToken
 
 ActorRole = Literal["CITIZEN", "OFFICER", "SUPERVISOR", "HUMAN_REVIEWER", "AI_SYSTEM"]
 StaffRole = Literal["OFFICER", "SUPERVISOR", "HUMAN_REVIEWER"]
@@ -240,6 +245,202 @@ def create_citizen_session_context() -> ActorContext:
     )
 
 
+_DUMMY_CITIZEN_PBKDF2_HASH = hash_password("mastermind-dummy-timing-guard-v1", iterations=200_000)
+
+
+def authenticate_citizen_account(
+    db: Session,
+    *,
+    email: str,
+    password: str,
+) -> tuple[ActorContext, CitizenAccount]:
+    """Authenticate a registered citizen with constant-time anti-enumeration checks."""
+    normalized_email = email.strip().lower()
+    account = db.scalar(select(CitizenAccount).where(CitizenAccount.email == normalized_email))
+    if account is None:
+        verify_password(password or "invalid", _DUMMY_CITIZEN_PBKDF2_HASH)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid citizen credentials or inactive account.",
+        )
+
+    password_valid = verify_password(password, account.password_hash)
+    if not password_valid or not account.is_active or not account.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid citizen credentials or inactive account.",
+        )
+
+    # Registered citizen logins are always strictly scoped to the CITIZEN role
+    return (
+        ActorContext(
+            actor_type="CITIZEN",
+            actor_id=account.actor_id,
+            department_id=None,
+            session_id=account.citizen_session_id,
+        ),
+        account,
+    )
+
+
+def register_citizen_account(
+    db: Session,
+    *,
+    full_name: str,
+    email: str,
+    mobile_number: str | None,
+    password: str,
+    preferred_language: str,
+) -> CitizenAccount:
+    """Create a registered CitizenAccount with PBKDF2-SHA256 hashing and truthful verification state.
+
+    Because MASTERmind AI currently has only a simulated notification sink (`notification_service.py`)
+    and no integrated real email/SMS OTP provider, new self-registered accounts are created with
+    `is_verified=False` and `verification_status='PENDING_VERIFICATION'` rather than falsely marking
+    the email/mobile as verified. Milestone 2 login checks (`is_active and is_verified`) remain intact.
+    """
+    normalized_email = email.strip().lower()
+    existing = db.scalar(select(CitizenAccount.account_id).where(CitizenAccount.email == normalized_email))
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email address is already registered.",
+        )
+
+    now = datetime.now(timezone.utc)
+    lang = preferred_language if preferred_language in {"en", "mr", "hi"} else "en"
+    account = CitizenAccount(
+        account_id=str(uuid4()),
+        actor_id=f"cit-reg-{uuid4().hex[:12]}",
+        citizen_session_id=f"sess-reg-{uuid4().hex[:16]}",
+        full_name=" ".join(full_name.strip().split()),
+        email=normalized_email,
+        mobile_number=mobile_number.strip() if mobile_number and mobile_number.strip() else None,
+        password_hash=hash_password(password),
+        preferred_language=lang,
+        is_active=True,
+        is_verified=False,
+        verification_status="PENDING_VERIFICATION",
+        consent_accepted_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(account)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        err_text = str(exc).lower()
+        if "email" in err_text or "unique" in err_text:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email address is already registered.",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to complete citizen registration due to a database integrity error.",
+        ) from exc
+    return account
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def hash_reset_token(raw_token: str) -> str:
+    """Return SHA-256 hex digest of a raw password-reset token (never store raw tokens)."""
+    return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+
+
+def create_citizen_password_reset_token(
+    db: Session,
+    *,
+    email: str,
+    ttl_seconds: int = 1800,
+) -> tuple[CitizenAccount | None, str | None, datetime | None]:
+    """Generate and persist a hashed single-use reset token if an active citizen account matches."""
+    normalized_email = email.strip().lower()
+    account = db.scalar(select(CitizenAccount).where(CitizenAccount.email == normalized_email))
+    if account is None or not account.is_active:
+        return None, None, None
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(seconds=max(60, int(ttl_seconds)))
+
+    # Invalidate any prior unused tokens for this citizen before issuing a fresh single-use token
+    db.execute(
+        update(CitizenPasswordResetToken)
+        .where(
+            CitizenPasswordResetToken.citizen_account_id == account.account_id,
+            CitizenPasswordResetToken.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
+
+    raw_token = secrets.token_urlsafe(32)
+    token_row = CitizenPasswordResetToken(
+        id=str(uuid4()),
+        citizen_account_id=account.account_id,
+        token_hash=hash_reset_token(raw_token),
+        created_at=now,
+        expires_at=expires_at,
+        used_at=None,
+    )
+    db.add(token_row)
+    db.flush()
+    return account, raw_token, expires_at
+
+
+def consume_citizen_password_reset_token(
+    db: Session,
+    *,
+    raw_token: str,
+    new_password: str,
+) -> CitizenAccount:
+    """Validate single-use hashed token, update citizen password transactionally, and rotate session ID."""
+    token_hash = hash_reset_token(raw_token)
+    token_row = db.scalar(
+        select(CitizenPasswordResetToken).where(CitizenPasswordResetToken.token_hash == token_hash)
+    )
+    if token_row is None or token_row.used_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or already used password reset token.",
+        )
+
+    now = datetime.now(timezone.utc)
+    if _ensure_utc(token_row.expires_at) < now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password reset token has expired. Please request a new reset.",
+        )
+
+    account = db.scalar(
+        select(CitizenAccount).where(CitizenAccount.account_id == token_row.citizen_account_id)
+    )
+    if account is None or not account.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or inactive citizen account.",
+        )
+
+    account.password_hash = hash_password(new_password)
+    account.citizen_session_id = f"sess-reg-{uuid4().hex[:16]}"
+    account.updated_at = now
+    db.execute(
+        update(CitizenPasswordResetToken)
+        .where(
+            CitizenPasswordResetToken.citizen_account_id == account.account_id,
+            CitizenPasswordResetToken.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
+    db.flush()
+    return account
+
+
 def _parse_staff_credentials_map(app_settings: Settings) -> dict[str, dict[str, Any]]:
     raw = app_settings.staff_auth_credentials_json.strip()
     if not raw:
@@ -259,7 +460,7 @@ def authenticate_staff_user(
     role: ActorRole,
     department_id: str | None = None,
 ) -> ActorContext:
-    """Verify staff login strictly against environment-configured credentials or hashes."""
+    """Verify staff login against server-side credential configuration with strict production hardening."""
     if role not in STAFF_ROLES:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -267,6 +468,7 @@ def authenticate_staff_user(
         )
 
     clean_user = username.strip()
+    requested_dept = (department_id or "").strip() or None
     if not clean_user or not password:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -286,7 +488,7 @@ def authenticate_staff_user(
             detail="Staff authentication credentials are not configured on the server.",
         )
 
-    # 1. Check user-keyed or role-keyed JSON credential map first
+    # 1. Per-user (preferred) or role-keyed credential entry in STAFF_AUTH_CREDENTIALS_JSON
     entry: dict[str, Any] | None = None
     if clean_user in cred_map and isinstance(cred_map[clean_user], dict):
         entry = cred_map[clean_user]
@@ -294,32 +496,85 @@ def authenticate_staff_user(
         entry = cred_map[role]
 
     if entry is not None:
-        entry_role = str(entry.get("role") or role).upper()
+        entry_role = str(entry.get("role") or "").upper()
         entry_secret = str(entry.get("password_hash") or entry.get("password") or "")
         expected_user = str(entry.get("username") or clean_user).strip()
-        if (
-            entry_role == role
-            and hmac.compare_digest(clean_user, expected_user)
-            and verify_password(password, entry_secret)
-        ):
+        if not expected_user or entry_role != role:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid staff credentials.",
+            )
+        if not (hmac.compare_digest(clean_user, expected_user) and verify_password(password, entry_secret)):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid staff credentials.",
+            )
+
+        assigned_dept = str(entry.get("department_id") or "").strip() or None
+        if app_settings.is_production() and role == "OFFICER" and not assigned_dept:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Production OFFICER credential lacks server-pinned department_id.",
+            )
+        if assigned_dept is not None:
+            if requested_dept is not None and requested_dept != assigned_dept:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid staff credentials.",
+                )
+            final_dept: str | None = assigned_dept
+        elif app_settings.is_production():
+            if requested_dept is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid staff credentials.",
+                )
+            final_dept = None
+        else:
+            final_dept = requested_dept
+
+        return ActorContext(
+            actor_type=role,
+            actor_id=expected_user,
+            department_id=final_dept,
+            session_id=f"staff-{uuid4().hex[:16]}",
+        )
+
+    # 2. Shared role-level environment password fallback (hardened in production)
+    configured_secret = role_env_secrets.get(role, "")
+    if app_settings.is_production():
+        # Production officers are strictly department-scoped and cannot use shared role passwords
+        if role == "OFFICER":
+            if cred_map:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid staff credentials.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Production OFFICER authentication requires individual credentials in STAFF_AUTH_CREDENTIALS_JSON.",
+            )
+        # Never trust client-supplied department claims under production shared fallback
+        if requested_dept is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid staff credentials.",
+            )
+        if configured_secret and verify_password(password, configured_secret):
             return ActorContext(
                 actor_type=role,
                 actor_id=clean_user,
-                department_id=str(entry.get("department_id") or department_id or "") or None,
+                department_id=None,
+                session_id=f"staff-{uuid4().hex[:16]}",
             )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid staff credentials.",
-        )
-
-    # 2. Check role-specific environment credential/hash
-    configured_secret = role_env_secrets.get(role, "")
-    if configured_secret and verify_password(password, configured_secret):
-        return ActorContext(
-            actor_type=role,
-            actor_id=clean_user,
-            department_id=department_id,
-        )
+    else:
+        if configured_secret and verify_password(password, configured_secret):
+            return ActorContext(
+                actor_type=role,
+                actor_id=clean_user,
+                department_id=requested_dept if role in {"OFFICER", "SUPERVISOR"} else None,
+                session_id=f"staff-{uuid4().hex[:16]}",
+            )
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,

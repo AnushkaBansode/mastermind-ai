@@ -36,6 +36,7 @@ COPY --from=builder /opt/venv /opt/venv
 COPY backend/ /app/backend/
 COPY scripts/ /app/scripts/
 COPY data/raw/ /app/data/raw/
+COPY data/models/ /app/data/models/
 
 RUN sed -i 's/\r$//' /app/backend/docker-entrypoint.sh \
     && chmod +x /app/backend/docker-entrypoint.sh \

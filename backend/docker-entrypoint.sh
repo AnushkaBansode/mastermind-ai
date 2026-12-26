@@ -7,10 +7,8 @@ if [ "${RUN_MIGRATIONS_ON_STARTUP:-false}" = "true" ]; then
 fi
 
 if [ "${AUTO_BUILD_LOCAL_ARTIFACTS:-false}" = "true" ]; then
-  if [ ! -f "${CHROMA_PERSIST_DIRECTORY:-/app/data/chroma}/tfidf_rag_pipeline.joblib" ]; then
-    echo "[backend] Indexing local ChromaDB precedents..."
-    python /app/scripts/index_historical_grievances.py
-  fi
+  echo "[backend] Checking RAG vectorizer and ChromaDB collection readiness..."
+  python /app/scripts/index_historical_grievances.py --ensure-ready
   if [ ! -f "${SLA_MODEL_PATH:-/app/data/models/sla_breach_model_v1.joblib}" ]; then
     echo "[backend] Training local SLA model..."
     python /app/scripts/train_sla_model.py

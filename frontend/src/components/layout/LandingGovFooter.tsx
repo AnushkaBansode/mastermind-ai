@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Info, X } from 'lucide-react';
 import { useLanguage } from '../../context/LanguageContext';
 import { MastermindLogo } from '../common/BrandLogo';
+import { PortalInfoModal, type PortalInfoModalContent } from '../common/PortalInfoModal';
 
 type InfoTopicKey =
   | 'aboutPortal'
@@ -19,80 +19,94 @@ type InfoTopicKey =
   | 'helpSupport'
   | 'faq';
 
-interface TopicDetail {
-  title: string;
-  body: string;
-}
+type TopicDetail = PortalInfoModalContent;
 
 export function LandingGovFooter() {
   const { t } = useLanguage();
-  const [activeTopic, setActiveTopic] = useState<TopicDetail | null>(null);
+  const [activeTopicKey, setActiveTopicKey] = useState<InfoTopicKey | null>(null);
 
-  useEffect(() => {
-    if (!activeTopic) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setActiveTopic(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [activeTopic]);
-
-  const openInfoTopic = (key: InfoTopicKey) => {
+  const activeTopic = useMemo<TopicDetail | null>(() => {
+    if (!activeTopicKey) return null;
     const details: Record<InfoTopicKey, TopicDetail> = {
       aboutPortal: {
-        title: t.footer.aboutLinks.aboutPortal,
-        body: t.landing.infoBody,
+        title: t.footer.contact.portalOverview,
+        statusBadge: t.footer.bottomEcosystem,
+        summary: t.footer.topicBodies.portalOverviewSummary,
+        sections: [
+          {
+            heading: t.footer.topicBodies.portalOverviewObjectivesHeading,
+            body: t.footer.topicBodies.portalOverviewObjectivesBody,
+          },
+          {
+            heading: t.footer.topicBodies.portalOverviewAiHeading,
+            body: t.footer.topicBodies.portalOverviewAiBody,
+          },
+          {
+            heading: t.footer.topicBodies.portalOverviewStaffHeading,
+            body: t.footer.topicBodies.portalOverviewStaffBody,
+          },
+        ],
+        ctaLabel: t.footer.importantLinks.registration,
+        ctaTo: '/citizen/register-grievance',
       },
       mission: {
         title: t.footer.aboutLinks.mission,
-        body: `${t.brand.tagline} Built around transparent multilingual intake, deterministic policy enforcement, proactive SLA escalation, and accountable departmental resolution for Nanded District workflows.`,
+        summary: `${t.brand.tagline} ${t.footer.topicBodies.mission}`,
       },
       howItWorks: {
         title: t.footer.aboutLinks.howItWorks,
-        body: '1. Sign in via a verified session and describe the issue by text or voice (Marathi, Hindi, English, or code-mixed). 2. Review extracted fields, answer optional clarification prompts, and explicitly confirm submission. 3. The multi-agent backend assigns an eligible department, predicts SLA risk, links duplicate incidents without merging individual tickets, and routes sensitive or uncertain cases to Human Review.',
+        summary: t.footer.topicBodies.howItWorks,
       },
       aiManagement: {
         title: t.footer.aboutLinks.aiManagement,
-        body: 'Specialized intake, extraction, clarification, classification, RAG precedent retrieval, duplicate detection, and SLA prediction work through shared PostgreSQL workflow state. Every automated decision includes inspectable structured rationale and supporting evidence rather than opaque chatbot answers.',
+        summary: t.footer.topicBodies.aiManagement,
       },
       humanOversight: {
         title: t.footer.aboutLinks.humanOversight,
-        body: 'Deterministic backend policy rules require authorized HUMAN_REVIEWER / SUPERVISOR approval before sensitive, identity-hiding, or low-confidence grievances can be resolved or closed. AI_SYSTEM and ordinary officers are blocked at the API layer from closing protected cases autonomously.',
+        summary: t.footer.topicBodies.humanOversight,
       },
       classification: {
         title: t.footer.serviceLinks.classification,
-        body: 'Complaint categories and responsible departments are validated strictly against the 30-category official Category Master and 20-department directory stored in PostgreSQL. Low-confidence predictions remain unresolved until reviewed by authorized personnel.',
+        summary: t.footer.topicBodies.classification,
       },
       privacy: {
         title: t.footer.policyLinks.privacy,
-        body: 'PII redaction protects complainant details before external LLM calls where enabled, and sensitive or identity-hiding grievances are isolated from external tracing. Citizens only access their own scoped session grievances and never view internal AI execution traces or confidential officer remarks.',
+        summary: t.footer.topicBodies.privacy,
       },
       terms: {
         title: t.footer.policyLinks.terms,
-        body: 'Access to Officer, Department, Human Review, and Collector portals requires backend-verified authentication tokens and role authorization. Every status change and human review action requires structured reasoning recorded in immutable audit logs.',
+        summary: t.footer.topicBodies.terms,
       },
       accessibility: {
         title: t.footer.policyLinks.accessibility,
-        body: 'Designed with semantic HTML landmarks, keyboard-focusable controls, reduced-motion support, dark/light contrast compliance, and full English, Marathi (Unicode Devanagari), and Hindi localization.',
+        summary: t.footer.topicBodies.accessibility,
       },
       disclaimer: {
         title: t.footer.policyLinks.disclaimer,
-        body: t.footer.disclaimerText,
+        summary: t.footer.disclaimerText,
       },
       websiteInfo: {
         title: t.footer.policyLinks.websiteInfo,
-        body: `${t.brand.name} — ${t.footer.bottomEcosystem}. React + TypeScript frontend integrated with a FastAPI, LangGraph, and PostgreSQL backend architecture for Nanded District civic redressal workflows.`,
+        summary: `${t.brand.name} — ${t.footer.bottomEcosystem}. ${t.footer.topicBodies.websiteInfo}`,
       },
       helpSupport: {
         title: t.footer.importantLinks.helpSupport,
-        body: 'Citizens can begin filing or tracking grievances right away using the Verified Citizen Session option in the Sign-In card, or review account onboarding and credential recovery guidance on the Registration and Forgot Password pages.',
+        summary: t.footer.topicBodies.helpSupport,
+        ctaLabel: t.citizenHelp.pageTitle,
+        ctaTo: '/help',
       },
       faq: {
         title: t.footer.contact.faq,
-        body: 'Q: Which languages are supported? English, Marathi, Hindi, and code-mixed complaints via text or voice. Q: Is a separate registration required for citizens? No — verified citizen sessions let you register and track grievances right away while email/password registration awaits backend enablement. Q: Are sensitive cases resolved automatically? Never; deterministic policy locks require authorized human reviewer approval.',
+        summary: t.footer.topicBodies.faq,
+        ctaLabel: t.citizenHelp.pageTitle,
+        ctaTo: '/help',
       },
     };
-    setActiveTopic(details[key]);
+    return details[activeTopicKey];
+  }, [activeTopicKey, t]);
+
+  const openInfoTopic = (key: InfoTopicKey) => {
+    setActiveTopicKey(key);
   };
 
   const headingClass =
@@ -245,31 +259,19 @@ export function LandingGovFooter() {
             <h3 className={headingClass}>{t.footer.policiesHeading}</h3>
             <ul className={listClass}>
               <li>
-                <button
-                  type="button"
-                  onClick={() => openInfoTopic('privacy')}
-                  className={linkClass}
-                >
+                <Link to="/privacy-policy" className={linkClass}>
                   {t.footer.policyLinks.privacy}
-                </button>
+                </Link>
               </li>
               <li>
-                <button
-                  type="button"
-                  onClick={() => openInfoTopic('terms')}
-                  className={linkClass}
-                >
+                <Link to="/terms-of-use" className={linkClass}>
                   {t.footer.policyLinks.terms}
-                </button>
+                </Link>
               </li>
               <li>
-                <button
-                  type="button"
-                  onClick={() => openInfoTopic('accessibility')}
-                  className={linkClass}
-                >
+                <Link to="/accessibility" className={linkClass}>
                   {t.footer.policyLinks.accessibility}
-                </button>
+                </Link>
               </li>
               <li>
                 <button
@@ -306,12 +308,12 @@ export function LandingGovFooter() {
                 </button>
               </li>
               <li>
-                <Link to="/citizen/dashboard" className={linkClass}>
+                <Link to="/help" className={linkClass}>
                   {t.footer.contact.citizenAssistance}
                 </Link>
               </li>
               <li>
-                <Link to="/citizen/register-grievance" className={linkClass}>
+                <Link to="/grievance-help" className={linkClass}>
                   {t.footer.contact.submissionHelp}
                 </Link>
               </li>
@@ -353,50 +355,11 @@ export function LandingGovFooter() {
         </div>
       </div>
 
-      {/* Accessible Informational Modal for Footer Topics */}
-      {activeTopic && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="footer-topic-dialog-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs"
-          onClick={() => setActiveTopic(null)}
-        >
-          <div
-            className="w-full max-w-lg rounded-2xl border border-[#E7C68E]/35 bg-[#0B1026] p-6 text-[#F5F3FF] shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-white/15 pb-3">
-              <div className="flex items-center gap-2">
-                <Info className="h-4 w-4 text-[#F3D299]" />
-                <h2 id="footer-topic-dialog-title" className="text-base font-bold text-white">
-                  {activeTopic.title}
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveTopic(null)}
-                aria-label={t.footer.closeDialog}
-                className="rounded-lg p-1 text-[#CBD5E1] hover:bg-white/10 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="mt-4 text-sm leading-relaxed text-[#E2E8F0]">
-              {activeTopic.body}
-            </p>
-            <div className="mt-5 flex justify-end">
-              <button
-                type="button"
-                onClick={() => setActiveTopic(null)}
-                className="rounded-xl border border-[#E7C68E]/40 bg-[#171B3D] px-4 py-2 text-xs font-semibold text-[#F3D299] hover:bg-[#1E2554]"
-              >
-                {t.footer.closeDialog}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <PortalInfoModal
+        content={activeTopic}
+        closeLabel={t.footer.closeDialog}
+        onClose={() => setActiveTopicKey(null)}
+      />
     </footer>
   );
 }

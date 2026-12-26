@@ -1169,10 +1169,24 @@ export const grievanceService = {
     email: string;
     mobile_number: string;
     password: string;
+    confirm_password?: string;
     preferred_language: SupportedLanguage;
     privacy_consent: boolean;
-  }): Promise<{ message: string }> {
-    return apiRequest<{ message: string }>('/api/auth/register', {
+  }): Promise<{
+    account_id?: string;
+    actor_id?: string;
+    actor_type?: 'CITIZEN';
+    citizen_session_id?: string;
+    preferred_language?: SupportedLanguage;
+    is_active?: boolean;
+    is_verified?: boolean;
+    verification_status?: string;
+    verification_required?: boolean;
+    verification_provider?: string;
+    consent_accepted_at?: string;
+    message: string;
+  }> {
+    return apiRequest('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -1181,8 +1195,32 @@ export const grievanceService = {
   async requestPasswordReset(payload: {
     email: string;
     role_hint: string;
-  }): Promise<{ message: string }> {
-    return apiRequest<{ message: string }>('/api/auth/forgot-password', {
+    language_hint?: SupportedLanguage;
+  }): Promise<{
+    accepted?: boolean;
+    delivery_configured?: boolean;
+    delivery_status?: 'sent' | 'pending_external_provider';
+    provider?: string;
+    expires_in_seconds?: number;
+    message: string;
+  }> {
+    return apiRequest('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async confirmPasswordReset(payload: {
+    token: string;
+    new_password: string;
+    confirm_password?: string;
+  }): Promise<{
+    reset_completed: boolean;
+    actor_type: 'CITIZEN';
+    verification_required: boolean;
+    message: string;
+  }> {
+    return apiRequest('/api/auth/reset-password', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

@@ -46,7 +46,7 @@ export function StaffLoginModal({
     e.preventDefault();
     setErrorMessage(null);
     if (!username.trim() || !password) {
-      setErrorMessage('Username and password are required.');
+      setErrorMessage(t.landing.staffCredentialsRequired);
       return;
     }
     setSubmitting(true);
@@ -55,13 +55,13 @@ export function StaffLoginModal({
         role,
         username: username.trim(),
         password,
-        departmentId: role === 'OFFICER' && departmentId ? departmentId : null,
+        departmentId: (role === 'OFFICER' || role === 'SUPERVISOR') && departmentId ? departmentId : null,
       });
       setPassword('');
       onSuccess?.();
       onClose();
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to sign in.');
+      setErrorMessage(err instanceof Error ? err.message : t.landing.authFailedError);
     } finally {
       setSubmitting(false);
     }
@@ -128,7 +128,7 @@ export function StaffLoginModal({
             </select>
           </div>
 
-          {role === 'OFFICER' && (
+          {(role === 'OFFICER' || role === 'SUPERVISOR') && (
             <div>
               <label
                 htmlFor="staff-login-department"

@@ -1,9 +1,25 @@
 from datetime import date, datetime
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.security import ActorRole, StaffRole
+
+_EMAIL_FORMAT_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def validate_password_strength_rules(password: str) -> str:
+    """Enforce consistent minimum citizen password strength across registration and resets."""
+    if len(password) < 8:
+        raise ValueError("Password must be at least 8 characters.")
+    if (
+        not any(ch.isupper() for ch in password)
+        or not any(ch.islower() for ch in password)
+        or not any(ch.isdigit() for ch in password)
+    ):
+        raise ValueError("Password must include at least one uppercase letter, one lowercase letter, and one digit.")
+    return password
 
 
 class TokenRequest(BaseModel):
@@ -24,6 +40,154 @@ class CitizenSessionRequest(BaseModel):
     language_hint: Literal["en", "mr", "hi"] | None = None
 
 
+class CitizenLoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=256)
+    language_hint: Literal["en", "mr", "hi"] | None = None
+
+    @field_validator("email")
+    @classmethod
+    def _validate_normalized_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not _EMAIL_FORMAT_RE.match(normalized):
+            raise ValueError("Invalid email address format.")
+        return normalized
+
+
+class CitizenRegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str = Field(min_length=2, max_length=120)
+    email: str = Field(min_length=5, max_length=254)
+    mobile_number: str | None = Field(default=None, max_length=20)
+    password: str = Field(min_length=8, max_length=128)
+    confirm_password: str | None = Field(default=None, max_length=128)
+    preferred_language: Literal["en", "mr", "hi"] = "en"
+    privacy_consent: bool
+
+    @model_validator(mode="after")
+    def _validate_passwords_match(self) -> "CitizenRegisterRequest":
+        if self.confirm_password is not None and self.confirm_password != self.password:
+            raise ValueError("Password and confirm password do not match.")
+        return self
+
+    @field_validator("full_name")
+    @classmethod
+    def _validate_full_name(cls, value: str) -> str:
+        cleaned = " ".join(value.strip().split())
+        if len(cleaned) < 2:
+            raise ValueError("Full name must be at least 2 characters.")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def _validate_register_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not _EMAIL_FORMAT_RE.match(normalized):
+            raise ValueError("Invalid email address format.")
+        return normalized
+
+    @field_validator("mobile_number")
+    @classmethod
+    def _validate_mobile(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not re.match(r"^\d{10}$", cleaned):
+            raise ValueError("Mobile number must be a valid 10-digit number.")
+        return cleaned
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password_strength(cls, value: str) -> str:
+        return validate_password_strength_rules(value)
+
+    @field_validator("privacy_consent")
+    @classmethod
+    def _validate_consent(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("Privacy policy consent is required to register.")
+        return True
+
+
+class ForgotPasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(min_length=2, max_length=254)
+    role_hint: str = Field(default="CITIZEN", max_length=40)
+    language_hint: Literal["en", "mr", "hi"] | None = None
+
+    @model_validator(mode="after")
+    def _validate_email_for_citizen(self) -> "ForgotPasswordRequest":
+        normalized_role = (self.role_hint or "CITIZEN").strip().upper()
+        self.role_hint = normalized_role
+        cleaned_email = self.email.strip().lower()
+        self.email = cleaned_email
+        if normalized_role == "CITIZEN" and not _EMAIL_FORMAT_RE.match(cleaned_email):
+            raise ValueError("Invalid email address format.")
+        return self
+
+
+class ForgotPasswordResponse(BaseModel):
+    accepted: bool = True
+    delivery_configured: bool
+    delivery_status: Literal["sent", "pending_external_provider"]
+    provider: Literal["smtp", "none"]
+    expires_in_seconds: int
+    message: str
+
+
+class ResetPasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(min_length=16, max_length=512)
+    new_password: str = Field(min_length=8, max_length=128)
+    confirm_password: str | None = Field(default=None, max_length=128)
+
+    @field_validator("token")
+    @classmethod
+    def _clean_token(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 16:
+            raise ValueError("Invalid password reset token.")
+        return cleaned
+
+    @field_validator("new_password")
+    @classmethod
+    def _validate_new_password_strength(cls, value: str) -> str:
+        return validate_password_strength_rules(value)
+
+    @model_validator(mode="after")
+    def _validate_confirm_match(self) -> "ResetPasswordRequest":
+        if self.confirm_password is not None and self.confirm_password != self.new_password:
+            raise ValueError("New password and confirm password do not match.")
+        return self
+
+
+class ResetPasswordResponse(BaseModel):
+    reset_completed: bool = True
+    actor_type: Literal["CITIZEN"] = "CITIZEN"
+    verification_required: bool
+    message: str
+
+
+class CitizenRegisterResponse(BaseModel):
+    account_id: str
+    actor_id: str
+    actor_type: Literal["CITIZEN"] = "CITIZEN"
+    citizen_session_id: str
+    preferred_language: Literal["en", "mr", "hi"]
+    is_active: bool
+    is_verified: bool
+    verification_status: Literal["PENDING_VERIFICATION", "VERIFIED"]
+    verification_required: bool
+    verification_provider: Literal["none"] = "none"
+    consent_accepted_at: datetime
+    message: str
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
@@ -32,6 +196,8 @@ class TokenResponse(BaseModel):
     department_id: str | None = None
     session_id: str | None = None
     expires_in_seconds: int = 3600
+    auth_kind: Literal["anonymous", "registered", "staff"] | None = None
+    preferred_language: Literal["en", "mr", "hi"] | None = None
 
 
 class ActorIdentityOut(BaseModel):

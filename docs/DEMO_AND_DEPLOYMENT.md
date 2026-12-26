@@ -92,9 +92,11 @@ docker compose up -d
 Optional one-shot migration / artifact population inside the container:
 ```powershell
 docker compose exec backend python -m alembic -c backend/alembic.ini upgrade head
-docker compose exec backend python scripts/index_historical_grievances.py
+docker compose exec backend python scripts/index_historical_grievances.py --ensure-ready
 docker compose exec backend python scripts/train_sla_model.py
 ```
+
+> **Persistence & Startup Guard:** `mastermind_chroma` persists ChromaDB vectors across container restarts on a single Docker host. Cloud platforms without durable local volumes require mounting a persistent disk at `/app/data/chroma` (or setting `AUTO_BUILD_LOCAL_ARTIFACTS=true` on boot, which verifies vectorizer integrity, collection existence, and `indexed_vectors > 0` before indexing only when missing/empty/invalid). When `AUTO_BUILD_LOCAL_ARTIFACTS=false`, missing volumes intentionally keep RAG in truthful `degraded` readiness.
 
 Check container status and readiness:
 ```powershell

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import logging
+import threading
 from typing import Any, Callable, TypeVar
 
 from google import genai
@@ -36,6 +38,16 @@ class GeminiMalformedResponseError(ValueError):
     """Raised when the Gemini API returns empty, unparseable, or schema-invalid output."""
 
 
+_GEMINI_CLIENT_LOCK = threading.Lock()
+_GEMINI_CLIENT_CACHE: dict[tuple[bytes, int], Any] = {}
+
+
+def clear_gemini_client_cache() -> None:
+    """Clear process-cached Gemini API clients (for isolated testing)."""
+    with _GEMINI_CLIENT_LOCK:
+        _GEMINI_CLIENT_CACHE.clear()
+
+
 class GeminiStructuredClient:
     """Controlled wrapper around google-genai for Pydantic-validated structured JSON outputs."""
 
@@ -47,6 +59,8 @@ class GeminiStructuredClient:
     ) -> None:
         self._settings = app_settings
         self._client_factory = client_factory
+        self._instance_lock = threading.Lock()
+        self._factory_client_cache: dict[tuple[bytes, int], Any] = {}
 
     def is_configured(self) -> bool:
         """Return True only when a non-empty Gemini API key is configured."""
@@ -57,12 +71,43 @@ class GeminiStructuredClient:
         if not api_key:
             raise GeminiUnavailableError("GEMINI_API_KEY is not configured.")
         timeout_ms = max(1000, int(self._settings.gemini_timeout_seconds * 1000))
+        cache_key = (hashlib.sha256(api_key.encode("utf-8")).digest(), timeout_ms)
+
         if self._client_factory is not None:
-            return self._client_factory(api_key, timeout_ms)
-        return genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=timeout_ms),
-        )
+            with self._instance_lock:
+                cached = self._factory_client_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                try:
+                    client = self._client_factory(api_key, timeout_ms)
+                except GeminiUnavailableError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Gemini custom client initialization failed (%s).", type(exc).__name__)
+                    raise GeminiInvocationError(
+                        f"Gemini client initialization failed: {type(exc).__name__}"
+                    ) from exc
+                self._factory_client_cache[cache_key] = client
+                return client
+
+        with _GEMINI_CLIENT_LOCK:
+            cached = _GEMINI_CLIENT_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            try:
+                client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=timeout_ms),
+                )
+            except GeminiUnavailableError:
+                raise
+            except Exception as exc:
+                logger.warning("Gemini client initialization failed (%s).", type(exc).__name__)
+                raise GeminiInvocationError(
+                    f"Gemini client initialization failed: {type(exc).__name__}"
+                ) from exc
+            _GEMINI_CLIENT_CACHE[cache_key] = client
+            return client
 
     def generate_structured(
         self,

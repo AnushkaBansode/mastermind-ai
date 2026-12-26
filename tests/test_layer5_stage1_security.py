@@ -147,9 +147,11 @@ def test_production_auth_endpoints_staff_login_rbac_and_citizen_session(tmp_path
         )
         assert dev_tok.status_code == 403
 
-        # 3. POST /api/auth/citizen-session issues server-signed anonymous CITIZEN token
-        cit_resp = client.post("/api/auth/citizen-session", json={})
+        # 3. POST /api/auth/citizen-session issues server-signed anonymous CITIZEN token (including language_hint)
+        cit_resp = client.post("/api/auth/citizen-session", json={"language_hint": "mr"})
         assert cit_resp.status_code == 200
+        assert client.post("/api/auth/citizen-session", json={"language_hint": "hi"}).status_code == 200
+        assert client.post("/api/auth/citizen-session", json={"language_hint": "invalid"}).status_code == 422
         cit_data = cit_resp.json()
         assert cit_data["actor_type"] == "CITIZEN"
         assert cit_data["actor_id"].startswith("cit-")

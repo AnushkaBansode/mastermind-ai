@@ -1,12 +1,23 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Eye, EyeOff, Info, ShieldAlert, UserCheck } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Eye, EyeOff, Info, ShieldAlert, UserCheck } from 'lucide-react';
 import { useLanguage } from '../../context/LanguageContext';
 import { NANDED_ASSETS } from '../../constants/nandedMedia';
-import { ensureCitizenAuthToken } from '../../services/apiClient';
+import { ApiError, ensureCitizenAuthToken } from '../../services/apiClient';
 import { grievanceService } from '../../services/grievanceService';
 import type { SupportedLanguage } from '../../types/grievance';
 import { MastermindBrandLockup } from '../../components/common/BrandLogo';
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isStrongPassword(password: string): boolean {
+  return (
+    password.length >= 8 &&
+    /[A-Z]/.test(password) &&
+    /[a-z]/.test(password) &&
+    /\d/.test(password)
+  );
+}
 
 export function RegisterPage() {
   const { language, t } = useLanguage();
@@ -22,60 +33,93 @@ export function RegisterPage() {
   const [showPassword, setShowPassword] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const [registrationResult, setRegistrationResult] = useState<{
+    message: string;
+    actorId?: string;
+    verificationStatus?: string;
+    isVerified?: boolean;
+  } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pendingBackendNotice, setPendingBackendNotice] = useState(false);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting || submittingRef.current) return;
     setErrorMessage(null);
-    setStatusMessage(null);
+    setRegistrationResult(null);
     setPendingBackendNotice(false);
 
-    if (!fullName.trim() || !email.trim()) {
-      setErrorMessage('Full name and email address are required.');
+    const cleanedName = fullName.trim();
+    const cleanedEmail = email.trim().toLowerCase();
+    const cleanedMobile = mobile.trim();
+
+    if (cleanedName.length < 2 || !cleanedEmail) {
+      setErrorMessage(t.register.missingRequiredError);
       return;
     }
-    if (!/^\d{10}$/.test(mobile.trim())) {
-      setErrorMessage('Please enter a valid 10-digit mobile number.');
+    if (!EMAIL_PATTERN.test(cleanedEmail)) {
+      setErrorMessage(t.register.invalidEmailError);
       return;
     }
-    if (password.length < 8) {
-      setErrorMessage('Password must be at least 8 characters.');
+    if (!/^\d{10}$/.test(cleanedMobile)) {
+      setErrorMessage(t.register.invalidMobileError);
+      return;
+    }
+    if (!isStrongPassword(password)) {
+      setErrorMessage(t.register.weakPasswordError);
       return;
     }
     if (password !== confirmPassword) {
-      setErrorMessage('Password and confirmation do not match.');
+      setErrorMessage(t.register.passwordMismatchError);
       return;
     }
     if (!consent) {
-      setErrorMessage('Consent to privacy safeguards is required before submitting.');
+      setErrorMessage(t.register.consentRequiredError);
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const res = await grievanceService.registerCitizenAccount({
-        full_name: fullName.trim(),
-        email: email.trim(),
-        mobile_number: mobile.trim(),
+        full_name: cleanedName,
+        email: cleanedEmail,
+        mobile_number: cleanedMobile,
         password,
+        confirm_password: confirmPassword,
         preferred_language: preferredLang,
         privacy_consent: consent,
       });
-      setStatusMessage(res.message || 'Registration submitted.');
+      setRegistrationResult({
+        message: res.message,
+        actorId: res.actor_id,
+        verificationStatus: res.verification_status,
+        isVerified: res.is_verified,
+      });
       setPassword('');
       setConfirmPassword('');
-    } catch {
-      setPendingBackendNotice(true);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.status === 404) {
+          setPendingBackendNotice(true);
+        } else if (err.status === 409) {
+          setErrorMessage(t.register.duplicateEmailError);
+        } else {
+          setErrorMessage(err.detail || t.register.networkError);
+        }
+      } else {
+        setErrorMessage(t.register.networkError);
+      }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleEnterCitizenSession = async () => {
     try {
-      await ensureCitizenAuthToken(true);
+      await ensureCitizenAuthToken(true, preferredLang);
       navigate('/citizen/dashboard', { replace: true });
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to start citizen session.');
@@ -131,12 +175,47 @@ export function RegisterPage() {
                 {errorMessage}
               </div>
             )}
-            {statusMessage && (
+            {registrationResult && (
               <div
                 role="status"
-                className="rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900 dark:border-emerald-400/40 dark:bg-emerald-950/50 dark:text-emerald-100"
+                className="space-y-3 rounded-2xl border border-emerald-300 bg-emerald-50 p-4 text-xs text-emerald-950 dark:border-emerald-400/40 dark:bg-emerald-950/45 dark:text-emerald-100"
               >
-                {statusMessage}
+                <div className="flex items-start gap-2">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-300" />
+                  <div className="space-y-1">
+                    <p className="font-bold">{t.register.successHeading}</p>
+                    <p>{registrationResult.message}</p>
+                    {registrationResult.actorId && (
+                      <p className="font-mono text-[11px]">
+                        {t.register.actorIdLabel}: {registrationResult.actorId}
+                      </p>
+                    )}
+                    {registrationResult.verificationStatus && (
+                      <p className="font-semibold">
+                        {t.register.verificationStatusLabel}: {registrationResult.verificationStatus}
+                      </p>
+                    )}
+                    {registrationResult.isVerified === false && (
+                      <p className="opacity-90">{t.register.verificationPendingNotice}</p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Link
+                    to="/"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 dark:bg-emerald-400 dark:text-[#0B1026]"
+                  >
+                    {t.register.proceedToLoginBtn}
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => void handleEnterCitizenSession()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/50 px-3.5 py-2 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+                  >
+                    <UserCheck className="h-3.5 w-3.5" />
+                    {t.landing.citizenSessionBtn}
+                  </button>
+                </div>
               </div>
             )}
             {pendingBackendNotice && (
@@ -159,7 +238,7 @@ export function RegisterPage() {
               </div>
             )}
 
-            <form onSubmit={handleSubmit} className="space-y-3.5">
+            <form onSubmit={handleSubmit} noValidate className="space-y-3.5">
               <div>
                 <label htmlFor="reg-fullname" className="mb-1 block text-xs font-semibold">
                   {t.register.fullNameLabel}

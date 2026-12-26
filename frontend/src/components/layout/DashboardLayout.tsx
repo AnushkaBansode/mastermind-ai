@@ -35,6 +35,7 @@ import {
   hasActiveCitizenSession,
   isDemoPreviewEnabled,
   logoutAllSessions,
+  restoreStaffSessionFromBackend,
   STAFF_AUTH_CHANGED_EVENT,
   STAFF_AUTH_REQUIRED_EVENT,
   type StoredStaffSession,
@@ -99,6 +100,9 @@ export function DashboardLayout({ portal, children }: DashboardLayoutProps) {
     void getBackendAuthMode().then((mode) => {
       if (active) setAuthMode(mode);
     });
+    if (portal !== 'citizen' && getExplicitStaffSession()) {
+      void restoreStaffSessionFromBackend();
+    }
 
     const onAuthRequired = (event: Event) => {
       const detail = (event as CustomEvent<{ role?: StaffRole }>).detail;

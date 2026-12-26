@@ -8,10 +8,12 @@ performance on synthetic historical cases only and do not establish real-world a
 """
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
+import math
 from pathlib import Path
 import threading
 import time
@@ -23,6 +25,7 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, ConfigDict, Field
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.exceptions import NotFittedError
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
@@ -35,6 +38,7 @@ from sklearn.metrics import (
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.utils.validation import check_is_fitted
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -311,7 +315,7 @@ def train_and_evaluate_sla_models(
         ),
     }
 
-    target_path = Path(model_output_path) if model_output_path is not None else Path(settings.sla_model_path)
+    target_path = resolve_sla_model_path(model_output_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(artifact, target_path)
 
@@ -330,49 +334,398 @@ def train_and_evaluate_sla_models(
 
 _SLA_ARTIFACT_LOCK = threading.Lock()
 _SLA_ARTIFACT_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+_SLA_DIAGNOSTICS_CACHE: dict[str, tuple[int | None, "SlaModelLoadDiagnostics"]] = {}
+
+_CANONICAL_VALIDATION_ROW: dict[str, Any] = {
+    "category_id": "C001",
+    "department_id": "D001",
+    "priority": "MEDIUM",
+    "broad_location_taluka": "Nanded",
+    "sla_days": 5,
+    "sensitive": 0,
+    "identity_hiding": 0,
+    "complaint_length": 40,
+    "submission_month": 6,
+    "submission_dayofweek": 2,
+}
+
+
+@dataclass(frozen=True)
+class SlaModelLoadDiagnostics:
+    """Non-secret runtime readiness diagnostics for the trained SLA prediction pipeline."""
+
+    artifact_available: bool
+    model_loaded: bool
+    preprocessing_ready: bool
+    schema_validated: bool
+    inference_ready: bool
+    model_version: str
+    reason: str
+
+
+def resolve_sla_model_path(model_path: Path | str | None = None) -> Path:
+    """Resolve explicit or configured SLA model path cleanly across any working directory."""
+    return settings.resolve_sla_model_path(model_path)
+
+
+def validate_feature_schema(feature_columns: Any) -> bool:
+    """Verify artifact feature columns match the canonical pre-resolution training schema."""
+    if not isinstance(feature_columns, (list, tuple)):
+        return False
+    return list(feature_columns) == list(PREDICTIVE_FEATURE_COLUMNS)
+
+
+def validate_prediction_feature_row(feature_row: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate and normalize a prediction feature mapping, rejecting incomplete or malformed inputs."""
+    if not isinstance(feature_row, Mapping):
+        return None, "feature_row_not_mapping"
+
+    missing = [col for col in PREDICTIVE_FEATURE_COLUMNS if col not in feature_row]
+    if missing:
+        return None, f"missing_feature_columns:{','.join(missing)}"
+
+    cat_id = feature_row.get("category_id")
+    dept_id = feature_row.get("department_id")
+    prio_raw = feature_row.get("priority")
+    taluka_raw = feature_row.get("broad_location_taluka")
+    if not isinstance(cat_id, str) or not cat_id.strip():
+        return None, "invalid_category_id"
+    if not isinstance(dept_id, str) or not dept_id.strip():
+        return None, "invalid_department_id"
+    if not isinstance(prio_raw, str) or not prio_raw.strip():
+        return None, "invalid_priority"
+    norm_priority = _PRIORITY_TO_CANONICAL.get(prio_raw.strip().lower(), prio_raw.strip().upper())
+    if norm_priority not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+        return None, "unsupported_priority"
+    if not isinstance(taluka_raw, str) or not taluka_raw.strip():
+        return None, "invalid_taluka"
+
+    def _parse_int(val: Any) -> int | None:
+        if isinstance(val, bool):
+            return int(val)
+        if isinstance(val, int):
+            return val
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                return None
+            return int(val)
+        return None
+
+    sla_days = _parse_int(feature_row.get("sla_days"))
+    sensitive = _parse_int(feature_row.get("sensitive"))
+    identity_hiding = _parse_int(feature_row.get("identity_hiding"))
+    complaint_length = _parse_int(feature_row.get("complaint_length"))
+    submission_month = _parse_int(feature_row.get("submission_month"))
+    submission_dayofweek = _parse_int(feature_row.get("submission_dayofweek"))
+
+    if sla_days is None or sla_days < 1:
+        return None, "invalid_sla_days"
+    if sensitive is None or sensitive not in {0, 1}:
+        return None, "invalid_sensitive_flag"
+    if identity_hiding is None or identity_hiding not in {0, 1}:
+        return None, "invalid_identity_hiding_flag"
+    if complaint_length is None or complaint_length < 0:
+        return None, "invalid_complaint_length"
+    if submission_month is None or not (1 <= submission_month <= 12):
+        return None, "invalid_submission_month"
+    if submission_dayofweek is None or not (0 <= submission_dayofweek <= 6):
+        return None, "invalid_submission_dayofweek"
+
+    return (
+        {
+            "category_id": cat_id.strip(),
+            "department_id": dept_id.strip(),
+            "priority": norm_priority,
+            "broad_location_taluka": taluka_raw.strip(),
+            "sla_days": sla_days,
+            "sensitive": sensitive,
+            "identity_hiding": identity_hiding,
+            "complaint_length": complaint_length,
+            "submission_month": submission_month,
+            "submission_dayofweek": submission_dayofweek,
+        },
+        None,
+    )
+
+
+def _validate_loaded_pipeline_artifact(loaded: Any) -> tuple[dict[str, Any] | None, SlaModelLoadDiagnostics]:
+    """Validate deserialized SLA joblib artifact structure, schema, fitted steps, and probe inference."""
+    if not isinstance(loaded, dict):
+        return None, SlaModelLoadDiagnostics(
+            artifact_available=True,
+            model_loaded=False,
+            preprocessing_ready=False,
+            schema_validated=False,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="corrupted_artifact",
+        )
+
+    model_version = str(loaded.get("model_version") or "").strip()
+    pipeline = loaded.get("pipeline")
+    if not model_version or pipeline is None or not hasattr(pipeline, "predict_proba"):
+        return None, SlaModelLoadDiagnostics(
+            artifact_available=True,
+            model_loaded=False,
+            preprocessing_ready=False,
+            schema_validated=False,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="corrupted_artifact",
+        )
+
+    if not validate_feature_schema(loaded.get("feature_columns")):
+        return None, SlaModelLoadDiagnostics(
+            artifact_available=True,
+            model_loaded=False,
+            preprocessing_ready=False,
+            schema_validated=False,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="schema_mismatch",
+        )
+
+    named_steps = getattr(pipeline, "named_steps", None)
+    prep = named_steps.get("prep") if isinstance(named_steps, Mapping) else None
+    clf = named_steps.get("clf") if isinstance(named_steps, Mapping) else None
+    if prep is None or not hasattr(prep, "transform"):
+        return None, SlaModelLoadDiagnostics(
+            artifact_available=True,
+            model_loaded=False,
+            preprocessing_ready=False,
+            schema_validated=True,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="preprocessing_not_ready",
+        )
+    try:
+        check_is_fitted(prep)
+        if isinstance(prep, ColumnTransformer) and not getattr(prep, "transformers_", None):
+            raise NotFittedError("ColumnTransformer has no fitted transformers.")
+    except Exception:
+        return None, SlaModelLoadDiagnostics(
+            artifact_available=True,
+            model_loaded=False,
+            preprocessing_ready=False,
+            schema_validated=True,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="preprocessing_not_ready",
+        )
+
+    if clf is None or not hasattr(clf, "predict_proba"):
+        return None, SlaModelLoadDiagnostics(
+            artifact_available=True,
+            model_loaded=False,
+            preprocessing_ready=True,
+            schema_validated=True,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="model_not_fitted",
+        )
+    try:
+        check_is_fitted(clf)
+        classes = getattr(clf, "classes_", None)
+        if classes is None or len(classes) < 2:
+            raise NotFittedError("SLA classifier missing binary class labels.")
+    except Exception:
+        return None, SlaModelLoadDiagnostics(
+            artifact_available=True,
+            model_loaded=False,
+            preprocessing_ready=True,
+            schema_validated=True,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="model_not_fitted",
+        )
+
+    try:
+        probe_input = _to_columnar_matrix([_CANONICAL_VALIDATION_ROW])
+        probe_probs = pipeline.predict_proba(probe_input)
+        if len(probe_probs) != 1 or len(probe_probs[0]) < 2:
+            raise ValueError("Unexpected predict_proba shape.")
+        prob_val = float(probe_probs[0][1])
+        if not math.isfinite(prob_val) or not (0.0 <= prob_val <= 1.0):
+            raise ValueError("Non-finite or out-of-range predict_proba output.")
+    except Exception as exc:
+        logger.warning("SLA inference probe failed (%s); activating deterministic fallback.", type(exc).__name__)
+        return None, SlaModelLoadDiagnostics(
+            artifact_available=True,
+            model_loaded=True,
+            preprocessing_ready=True,
+            schema_validated=True,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="inference_probe_failed",
+        )
+
+    return loaded, SlaModelLoadDiagnostics(
+        artifact_available=True,
+        model_loaded=True,
+        preprocessing_ready=True,
+        schema_validated=True,
+        inference_ready=True,
+        model_version=model_version,
+        reason="ok",
+    )
 
 
 def clear_sla_artifact_cache() -> None:
-    """Clear in-memory cached Joblib SLA model artifacts."""
+    """Clear in-memory cached Joblib SLA model artifacts and diagnostics."""
     with _SLA_ARTIFACT_LOCK:
         _SLA_ARTIFACT_CACHE.clear()
+        _SLA_DIAGNOSTICS_CACHE.clear()
+
+
+def _inspect_sla_model_state(
+    model_path: Path | str | None = None,
+) -> tuple[dict[str, Any] | None, SlaModelLoadDiagnostics]:
+    path = resolve_sla_model_path(model_path)
+    cache_key = str(path.resolve(strict=False))
+
+    if not path.exists() or not path.is_file():
+        missing_diag = SlaModelLoadDiagnostics(
+            artifact_available=False,
+            model_loaded=False,
+            preprocessing_ready=False,
+            schema_validated=False,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="missing_artifact",
+        )
+        with _SLA_ARTIFACT_LOCK:
+            _SLA_ARTIFACT_CACHE.pop(cache_key, None)
+            _SLA_DIAGNOSTICS_CACHE[cache_key] = (None, missing_diag)
+        return None, missing_diag
+
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        missing_diag = SlaModelLoadDiagnostics(
+            artifact_available=False,
+            model_loaded=False,
+            preprocessing_ready=False,
+            schema_validated=False,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="missing_artifact",
+        )
+        with _SLA_ARTIFACT_LOCK:
+            _SLA_ARTIFACT_CACHE.pop(cache_key, None)
+            _SLA_DIAGNOSTICS_CACHE[cache_key] = (None, missing_diag)
+        return None, missing_diag
+
+    with _SLA_ARTIFACT_LOCK:
+        cached_art = _SLA_ARTIFACT_CACHE.get(cache_key)
+        cached_diag = _SLA_DIAGNOSTICS_CACHE.get(cache_key)
+        if cached_art is not None and cached_art[0] == mtime_ns and cached_diag is not None and cached_diag[0] == mtime_ns:
+            return cached_art[1], cached_diag[1]
+        if cached_art is None and cached_diag is not None and cached_diag[0] == mtime_ns:
+            return None, cached_diag[1]
+
+    try:
+        loaded = joblib.load(path)
+    except Exception as exc:
+        logger.warning("SLA model deserialization failed (%s); deterministic fallback active.", type(exc).__name__)
+        corrupt_diag = SlaModelLoadDiagnostics(
+            artifact_available=True,
+            model_loaded=False,
+            preprocessing_ready=False,
+            schema_validated=False,
+            inference_ready=False,
+            model_version=SLA_FALLBACK_MODEL_VERSION,
+            reason="corrupted_artifact",
+        )
+        with _SLA_ARTIFACT_LOCK:
+            _SLA_ARTIFACT_CACHE.pop(cache_key, None)
+            _SLA_DIAGNOSTICS_CACHE[cache_key] = (mtime_ns, corrupt_diag)
+        return None, corrupt_diag
+
+    validated_art, diag = _validate_loaded_pipeline_artifact(loaded)
+    if validated_art is None:
+        logger.warning("SLA model validation failed (%s); deterministic fallback active.", diag.reason)
+        with _SLA_ARTIFACT_LOCK:
+            _SLA_ARTIFACT_CACHE.pop(cache_key, None)
+            _SLA_DIAGNOSTICS_CACHE[cache_key] = (mtime_ns, diag)
+        return None, diag
+
+    with _SLA_ARTIFACT_LOCK:
+        _SLA_ARTIFACT_CACHE[cache_key] = (mtime_ns, validated_art)
+        _SLA_DIAGNOSTICS_CACHE[cache_key] = (mtime_ns, diag)
+    return validated_art, diag
 
 
 def _load_sla_artifact(model_path: Path | str | None = None) -> dict[str, Any] | None:
-    path = Path(model_path) if model_path is not None else Path(settings.sla_model_path)
-    if not path.exists():
-        return None
-    try:
-        cache_key = str(path.resolve())
-        mtime_ns = path.stat().st_mtime_ns
-        with _SLA_ARTIFACT_LOCK:
-            cached = _SLA_ARTIFACT_CACHE.get(cache_key)
-            if cached is not None and cached[0] == mtime_ns:
-                return cached[1]
-        loaded = joblib.load(path)
-        if isinstance(loaded, dict) and "pipeline" in loaded and "model_version" in loaded:
-            with _SLA_ARTIFACT_LOCK:
-                _SLA_ARTIFACT_CACHE[cache_key] = (mtime_ns, loaded)
-            return loaded
-    except Exception:
-        return None
-    return None
+    artifact, _diag = _inspect_sla_model_state(model_path=model_path)
+    return artifact
 
 
 def check_sla_model_readiness(model_path: Path | str | None = None) -> dict[str, object]:
     """Return non-secret readiness status for the local Scikit-learn SLA prediction artifact."""
-    artifact = _load_sla_artifact(model_path=model_path)
-    if artifact is None:
-        return {
-            "status": "degraded",
-            "model_loaded": False,
-            "model_version": SLA_FALLBACK_MODEL_VERSION,
-        }
+    artifact, diag = _inspect_sla_model_state(model_path=model_path)
+    is_ready = (
+        artifact is not None
+        and diag.artifact_available
+        and diag.model_loaded
+        and diag.preprocessing_ready
+        and diag.schema_validated
+        and diag.inference_ready
+    )
     return {
-        "status": "ready",
-        "model_loaded": True,
-        "model_version": str(artifact.get("model_version") or SLA_ML_MODEL_VERSION),
+        "status": "ready" if is_ready else "degraded",
+        "artifact_available": diag.artifact_available,
+        "model_loaded": diag.model_loaded,
+        "preprocessing_ready": diag.preprocessing_ready,
+        "schema_validated": diag.schema_validated,
+        "inference_ready": diag.inference_ready,
+        "model_version": diag.model_version if is_ready else SLA_FALLBACK_MODEL_VERSION,
+        "reason": diag.reason,
     }
+
+
+def initialize_sla_model(model_path: Path | str | None = None) -> dict[str, object]:
+    """Warm, validate, and cache the SLA prediction pipeline once on backend startup."""
+    readiness = check_sla_model_readiness(model_path=model_path)
+    if readiness["status"] == "ready":
+        logger.info("SLA ML pipeline initialized successfully (version=%s).", readiness["model_version"])
+    else:
+        logger.warning(
+            "SLA ML pipeline unavailable at startup (%s); deterministic fallback active.",
+            readiness.get("reason", "unknown"),
+        )
+    return readiness
+
+
+def _compute_deterministic_fallback_probability(
+    feature_row: Mapping[str, Any] | Any,
+    *,
+    remaining_hours: float | None = None,
+) -> float:
+    safe_row: Mapping[str, Any] = feature_row if isinstance(feature_row, Mapping) else {}
+    base = 0.28
+    prio = str(safe_row.get("priority") or "MEDIUM").strip().upper()
+    if prio == "CRITICAL":
+        base += 0.36
+    elif prio == "HIGH":
+        base += 0.24
+    elif prio == "LOW":
+        base -= 0.08
+    try:
+        if int(safe_row.get("sensitive") or 0) == 1:
+            base += 0.14
+    except (TypeError, ValueError):
+        pass
+    try:
+        if int(safe_row.get("sla_days") or 5) <= 2:
+            base += 0.12
+    except (TypeError, ValueError):
+        pass
+    if remaining_hours is not None and math.isfinite(remaining_hours):
+        if remaining_hours <= 6.0:
+            base = max(base, 0.86)
+        elif remaining_hours <= 24.0:
+            base = max(base, 0.66)
+    return round(max(0.05, min(0.98, base)), 4)
 
 
 def calculate_breach_probability(
@@ -382,40 +735,47 @@ def calculate_breach_probability(
     model_path: Path | str | None = None,
 ) -> tuple[float, str, str]:
     """Compute SLA breach probability via trained Scikit-learn model or deterministic fallback."""
+    validated_row, validation_error = validate_prediction_feature_row(feature_row)
+    if validation_error is not None or validated_row is None:
+        logger.warning(
+            "Invalid SLA prediction input (%s); activating deterministic fallback.",
+            validation_error or "invalid_input",
+        )
+        return (
+            _compute_deterministic_fallback_probability(feature_row, remaining_hours=remaining_hours),
+            SLA_FALLBACK_MODEL_VERSION,
+            "deterministic_fallback",
+        )
+
     artifact = _load_sla_artifact(model_path=model_path)
     if artifact is not None:
         try:
             pipeline: Pipeline = artifact["pipeline"]
-            X_input = _to_columnar_matrix([feature_row])
-            prob = float(pipeline.predict_proba(X_input)[0][1])
-            # Blend slight deterministic urgency near deadline (< 12h remaining) while preserving ML score
-            if remaining_hours is not None and remaining_hours <= 6.0:
-                prob = max(prob, 0.85)
-            elif remaining_hours is not None and remaining_hours <= 18.0:
-                prob = max(prob, 0.68)
+            X_input = _to_columnar_matrix([validated_row])
+            probs = pipeline.predict_proba(X_input)
+            if len(probs) < 1 or len(probs[0]) < 2:
+                raise ValueError("Unexpected predict_proba shape.")
+            prob = float(probs[0][1])
+            if not math.isfinite(prob):
+                raise ValueError("Non-finite probability output.")
+            # Blend slight deterministic urgency near deadline (< 18h remaining) while preserving ML score
+            if remaining_hours is not None and math.isfinite(remaining_hours):
+                if remaining_hours <= 6.0:
+                    prob = max(prob, 0.85)
+                elif remaining_hours <= 18.0:
+                    prob = max(prob, 0.68)
             return round(max(0.0, min(1.0, prob)), 4), str(artifact["model_version"]), "trained_ml_model"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "SLA ML inference failed (%s); falling back to deterministic SLA rules.",
+                type(exc).__name__,
+            )
 
-    # Deterministic fallback when model artifact is unavailable or fails to load
-    base = 0.28
-    prio = str(feature_row.get("priority", "MEDIUM")).upper()
-    if prio == "CRITICAL":
-        base += 0.36
-    elif prio == "HIGH":
-        base += 0.24
-    elif prio == "LOW":
-        base -= 0.08
-    if int(feature_row.get("sensitive", 0)) == 1:
-        base += 0.14
-    if int(feature_row.get("sla_days", 5)) <= 2:
-        base += 0.12
-    if remaining_hours is not None:
-        if remaining_hours <= 6.0:
-            base = max(base, 0.86)
-        elif remaining_hours <= 24.0:
-            base = max(base, 0.66)
-    return round(max(0.05, min(0.98, base)), 4), SLA_FALLBACK_MODEL_VERSION, "deterministic_fallback"
+    return (
+        _compute_deterministic_fallback_probability(validated_row, remaining_hours=remaining_hours),
+        SLA_FALLBACK_MODEL_VERSION,
+        "deterministic_fallback",
+    )
 
 
 def classify_sla_risk(
@@ -433,6 +793,70 @@ def classify_sla_risk(
     return "LOW"
 
 
+def _format_logistic_feature_name(raw_name: str, *, identity_hiding: bool) -> str:
+    cleaned = raw_name.split("__", 1)[-1]
+    if identity_hiding and (cleaned.startswith("broad_location_taluka_") or cleaned.startswith("category_id_")):
+        return "protected_case_attribute"
+    if cleaned.startswith("category_id_"):
+        return f"category={cleaned[len('category_id_'):]}"
+    if cleaned.startswith("department_id_"):
+        return f"department={cleaned[len('department_id_'):]}"
+    if cleaned.startswith("priority_"):
+        return f"priority={cleaned[len('priority_'):]}"
+    if cleaned.startswith("broad_location_taluka_"):
+        return f"taluka={cleaned[len('broad_location_taluka_'):]}"
+    return cleaned
+
+
+def _extract_logistic_feature_drivers(
+    feature_row: Mapping[str, Any],
+    *,
+    model_path: Path | str | None = None,
+    top_n: int = 3,
+) -> list[str]:
+    """Compute genuine per-case linear contributions from fitted LogisticRegression coef_."""
+    artifact = _load_sla_artifact(model_path=model_path)
+    if artifact is None:
+        return []
+    validated_row, err = validate_prediction_feature_row(feature_row)
+    if err is not None or validated_row is None:
+        return []
+    try:
+        pipeline = artifact["pipeline"]
+        prep = pipeline.named_steps.get("prep")
+        clf = pipeline.named_steps.get("clf")
+        if prep is None or clf is None or not hasattr(clf, "coef_") or not hasattr(prep, "get_feature_names_out"):
+            return []
+        X_trans = prep.transform(_to_columnar_matrix([validated_row]))
+        row_vec = X_trans.toarray()[0] if hasattr(X_trans, "toarray") else X_trans[0]
+        names = prep.get_feature_names_out()
+        coefs = clf.coef_[0]
+        is_hidden = bool(int(validated_row.get("identity_hiding", 0)) == 1)
+        contributions: list[tuple[float, str]] = []
+        for idx, val in enumerate(row_vec):
+            fval = float(val)
+            if abs(fval) < 1e-9:
+                continue
+            contrib = float(coefs[idx]) * fval
+            if not math.isfinite(contrib) or abs(contrib) < 1e-4:
+                continue
+            label = _format_logistic_feature_name(str(names[idx]), identity_hiding=is_hidden)
+            if label == "protected_case_attribute":
+                continue
+            contributions.append((contrib, label))
+        contributions.sort(key=lambda item: abs(item[0]), reverse=True)
+        top_items = contributions[:top_n]
+        if not top_items:
+            return []
+        formatted = ", ".join(
+            f"{label} ({'+' if val >= 0 else ''}{val:.2f} log-odds)"
+            for val, label in top_items
+        )
+        return [f"ML feature drivers (Logistic Regression): {formatted}"]
+    except Exception:
+        return []
+
+
 def explain_sla_risk(
     feature_row: dict[str, Any],
     *,
@@ -440,18 +864,26 @@ def explain_sla_risk(
     risk_level: str,
     remaining_hours: float | None,
     model_source: str,
+    model_drivers: list[str] | None = None,
 ) -> list[str]:
     """Generate transparent, non-PII risk drivers for citizens, officers, and supervisors."""
+    is_ml = model_source == "trained_ml_model"
     drivers: list[str] = [
-        f"Source: {'Scikit-learn ML model (trained on synthetic history)' if model_source == 'trained_ml_model' else 'Deterministic SLA rule fallback'}",
-        f"Predicted breach likelihood: {round(breach_probability * 100)}% ({risk_level})",
+        f"Source: {'Scikit-learn ML model (Logistic Regression estimate on synthetic history)' if is_ml else 'Deterministic SLA rule fallback'}",
+        (
+            f"Estimated breach probability (ML estimate — not a confirmed breach): {round(breach_probability * 100)}% ({risk_level})"
+            if remaining_hours is None or remaining_hours >= 0
+            else f"Estimated breach probability: {round(breach_probability * 100)}% ({risk_level})"
+        ),
         f"Priority tier: {feature_row.get('priority', 'MEDIUM')} | Configured SLA window: {feature_row.get('sla_days', 5)} day(s)",
     ]
     if remaining_hours is not None:
         if remaining_hours < 0:
-            drivers.append(f"Overdue past SLA deadline by {abs(remaining_hours):.1f} hrs")
+            drivers.append(f"Confirmed SLA status: OVERDUE past SLA deadline by {abs(remaining_hours):.1f} hrs")
         else:
-            drivers.append(f"Remaining SLA window: {remaining_hours:.1f} hrs")
+            drivers.append(f"Confirmed SLA status: Within window — deadline NOT breached ({remaining_hours:.1f} hrs remaining)")
+    if model_drivers:
+        drivers.extend(model_drivers)
     if int(feature_row.get("sensitive", 0)) == 1:
         drivers.append("Protected human-review safeguard active (no autonomous closure)")
     return drivers
@@ -498,12 +930,18 @@ def predict_sla_breach(
         model_path=model_path,
     )
     risk_level = classify_sla_risk(prob, remaining_hours=remaining_hours)
+    model_drivers = (
+        _extract_logistic_feature_drivers(feature_row, model_path=model_path)
+        if model_source == "trained_ml_model"
+        else []
+    )
     risk_factors = explain_sla_risk(
         feature_row,
         breach_probability=prob,
         risk_level=risk_level,
         remaining_hours=remaining_hours,
         model_source=model_source,
+        model_drivers=model_drivers,
     )
     escalation_triggered = (
         risk_level in {"HIGH", "CRITICAL"}
@@ -923,11 +1361,17 @@ def run_periodic_sla_sweep(
                     Escalation.grievance_id == grievance.grievance_id
                 )
             )
+            existing_pred_id = db.scalar(
+                select(SlaPrediction.id).where(
+                    SlaPrediction.grievance_id == grievance.grievance_id
+                )
+            )
 
             should_evaluate = (
                 (remaining is not None and remaining <= warn_window)
                 or grievance.urgency == "high"
                 or existing_esc_id is not None
+                or existing_pred_id is None
             )
             if not should_evaluate:
                 continue

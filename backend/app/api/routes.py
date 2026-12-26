@@ -9,11 +9,15 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, settings
 from app.core.security import (
     ActorContext,
+    authenticate_citizen_account,
     authenticate_staff_user,
+    consume_citizen_password_reset_token,
     create_access_token,
+    create_citizen_password_reset_token,
     create_citizen_session_context,
     get_current_actor,
     get_optional_actor,
+    register_citizen_account,
     require_roles,
 )
 from app.db.models import (
@@ -35,11 +39,16 @@ from app.schemas.api_models import (
     AssignGrievanceRequest,
     AuditEventOut,
     CategoryOut,
+    CitizenLoginRequest,
+    CitizenRegisterRequest,
+    CitizenRegisterResponse,
     CitizenSessionRequest,
     CreateGrievanceRequest,
     DepartmentOut,
     DepartmentWorkloadOut,
     EscalationAlertOut,
+    ForgotPasswordRequest,
+    ForgotPasswordResponse,
     GrievanceDetailOut,
     HistoricalGrievanceOut,
     HumanReviewDecisionRequest,
@@ -48,6 +57,8 @@ from app.schemas.api_models import (
     IncidentOut,
     LinkIncidentRequest,
     NotificationOut,
+    ResetPasswordRequest,
+    ResetPasswordResponse,
     SlaSweepSummaryOut,
     StaffLoginRequest,
     StatusHistoryOut,
@@ -57,6 +68,7 @@ from app.schemas.api_models import (
     UpdateStatusRequest,
 )
 from app.services.audit_service import write_audit_event
+from app.services.email_delivery_service import resolve_password_reset_provider
 from app.services.duplicate_service import (
     build_duplicate_candidates_payload_batch,
     build_duplicate_candidates_payload_for_grievance,
@@ -85,6 +97,8 @@ from app.services.sla_service import (
     build_sla_prediction_payload_batch,
     build_sla_prediction_payload_for_grievance,
     check_sla_model_readiness,
+    persist_sla_prediction_and_escalation,
+    predict_sla_breach,
     run_periodic_sla_sweep,
 )
 
@@ -229,9 +243,11 @@ def _serialize_grievance(
     db: Session,
     grievance: Grievance,
     actor: ActorContext | None,
+    *,
+    model_path: str | None = None,
 ) -> GrievanceDetailOut:
     """Serialize a single grievance while enforcing identity_hiding redaction rules."""
-    return _serialize_grievances_batch(db, [grievance], actor)[0]
+    return _serialize_grievances_batch(db, [grievance], actor, model_path=model_path)[0]
 
 
 def _resolve_runtime_settings(request: Request) -> Settings:
@@ -403,24 +419,369 @@ def issue_citizen_session_token(
         actor_type=citizen_ctx.actor_type,
         actor_id=citizen_ctx.actor_id,
         session_id=citizen_ctx.session_id,
+        auth_kind="anonymous",
+    )
+
+
+@router.post("/auth/register", response_model=CitizenRegisterResponse, status_code=status.HTTP_201_CREATED)
+def register_citizen(
+    payload: CitizenRegisterRequest,
+    db: Session = Depends(get_db),
+) -> CitizenRegisterResponse:
+    """Create a CITIZEN-only registered account in citizen_accounts with truthful pending verification."""
+    try:
+        account = register_citizen_account(
+            db,
+            full_name=payload.full_name,
+            email=payload.email,
+            mobile_number=payload.mobile_number,
+            password=payload.password,
+            preferred_language=payload.preferred_language,
+        )
+    except HTTPException as exc:
+        db.rollback()
+        write_audit_event(
+            db,
+            actor_type="CITIZEN",
+            actor_id="anonymous_registration_attempt",
+            action="CITIZEN_REGISTRATION_REJECTED",
+            entity_type="citizen_account",
+            entity_id="redacted",
+            reasoning_summary=f"Citizen registration rejected (status={exc.status_code}).",
+            policy_rule="CITIZEN_SELF_REGISTRATION_UNIQUE_EMAIL",
+            result="DENIED",
+        )
+        db.commit()
+        raise exc
+
+    write_audit_event(
+        db,
+        actor_type="CITIZEN",
+        actor_id=account.actor_id,
+        action="CITIZEN_REGISTRATION_CREATED",
+        entity_type="citizen_account",
+        entity_id=account.account_id,
+        reasoning_summary=(
+            f"Citizen account created (language={account.preferred_language}, "
+            f"verification_status={account.verification_status})."
+        ),
+        policy_rule="CITIZEN_ROLE_ONLY_TRUTHFUL_VERIFICATION",
+        result="ALLOWED",
+    )
+    db.commit()
+
+    return CitizenRegisterResponse(
+        account_id=account.account_id,
+        actor_id=account.actor_id,
+        actor_type="CITIZEN",
+        citizen_session_id=account.citizen_session_id,
+        preferred_language=(
+            account.preferred_language if account.preferred_language in {"en", "mr", "hi"} else "en"  # type: ignore[arg-type]
+        ),
+        is_active=account.is_active,
+        is_verified=account.is_verified,
+        verification_status="PENDING_VERIFICATION",
+        verification_required=True,
+        verification_provider="none",
+        consent_accepted_at=account.consent_accepted_at or account.created_at,
+        message=(
+            "Citizen account registered in MASTERmind AI. Automated email/OTP verification "
+            "is not configured yet, so account verification remains PENDING_VERIFICATION; "
+            "you can sign in once verified or use Continue as Citizen immediately."
+        ),
+    )
+
+
+@router.post("/auth/forgot-password", response_model=ForgotPasswordResponse)
+def request_citizen_password_reset(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> ForgotPasswordResponse:
+    """Issue a single-use hashed password-reset token for registered CITIZEN accounts only."""
+    if payload.role_hint != "CITIZEN":
+        write_audit_event(
+            db,
+            actor_type="CITIZEN",
+            actor_id="staff_reset_blocked",
+            action="STAFF_PASSWORD_RESET_BLOCKED",
+            entity_type="staff_credential",
+            entity_id="redacted",
+            reasoning_summary="Staff credential reset rejected on self-service endpoint.",
+            policy_rule="CITIZEN_ONLY_SELF_SERVICE_RESET",
+            result="DENIED",
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Staff credentials cannot be reset through citizen self-service. "
+                "Contact your Nanded District IT Administrator."
+            ),
+        )
+
+    active_settings = _resolve_runtime_settings(request)
+    injected_provider = getattr(request.app.state, "password_reset_provider", None)
+    provider = (
+        injected_provider
+        if injected_provider is not None
+        else resolve_password_reset_provider(active_settings)
+    )
+    ttl_seconds = int(active_settings.password_reset_token_ttl_seconds)
+
+    account, raw_token, _expires_at = create_citizen_password_reset_token(
+        db,
+        email=payload.email,
+        ttl_seconds=ttl_seconds,
+    )
+
+    delivery_configured = bool(getattr(provider, "is_configured", False))
+    provider_name: str = "smtp" if delivery_configured else "none"
+    delivery_failed = False
+
+    if account is not None and raw_token is not None and delivery_configured:
+        try:
+            attempt = provider.send_password_reset(
+                recipient_email=account.email,
+                reset_token=raw_token,
+                expires_minutes=max(1, ttl_seconds // 60),
+                language_hint=payload.language_hint or account.preferred_language,
+            )
+            provider_name = "smtp" if attempt.provider_name == "smtp" else "none"
+        except Exception:
+            delivery_failed = True
+
+    write_audit_event(
+        db,
+        actor_type="CITIZEN",
+        actor_id=account.actor_id if account is not None else "anonymous_reset_request",
+        action="CITIZEN_PASSWORD_RESET_REQUESTED",
+        entity_type="citizen_password_reset_token",
+        entity_id=account.account_id if account is not None else "redacted",
+        reasoning_summary=(
+            f"Password reset requested (provider={provider_name}, "
+            f"delivery_configured={delivery_configured}, delivery_failed={delivery_failed})."
+        ),
+        policy_rule="GENERIC_ANTI_ENUMERATION_RESET_RESPONSE",
+        result="ALLOWED",
+    )
+    db.commit()
+
+    # Identical generic response whether or not an account matched (no account enumeration or token leak)
+    if delivery_configured:
+        return ForgotPasswordResponse(
+            accepted=True,
+            delivery_configured=True,
+            delivery_status="sent",
+            provider="smtp",
+            expires_in_seconds=ttl_seconds,
+            message=(
+                "If an active citizen account matches that email address, single-use password "
+                "reset instructions have been dispatched to your email."
+            ),
+        )
+
+    return ForgotPasswordResponse(
+        accepted=True,
+        delivery_configured=False,
+        delivery_status="pending_external_provider",
+        provider="none",
+        expires_in_seconds=ttl_seconds,
+        message=(
+            "Password reset request recorded, but automated email/OTP delivery is pending external "
+            "SMTP provider configuration. Contact portal support or continue as an anonymous citizen session."
+        ),
+    )
+
+
+@router.post("/auth/reset-password", response_model=ResetPasswordResponse)
+def reset_citizen_password(
+    payload: ResetPasswordRequest,
+    db: Session = Depends(get_db),
+) -> ResetPasswordResponse:
+    """Validate single-use hashed token, update citizen password transactionally, and consume token."""
+    try:
+        account = consume_citizen_password_reset_token(
+            db,
+            raw_token=payload.token,
+            new_password=payload.new_password,
+        )
+    except HTTPException as exc:
+        db.rollback()
+        write_audit_event(
+            db,
+            actor_type="CITIZEN",
+            actor_id="anonymous_reset_confirm",
+            action="CITIZEN_PASSWORD_RESET_FAILED",
+            entity_type="citizen_password_reset_token",
+            entity_id="redacted",
+            reasoning_summary=f"Password reset confirmation rejected (status={exc.status_code}).",
+            policy_rule="SINGLE_USE_EXPIRING_TOKEN_HASH",
+            result="DENIED",
+        )
+        db.commit()
+        raise exc
+
+    write_audit_event(
+        db,
+        actor_type="CITIZEN",
+        actor_id=account.actor_id,
+        action="CITIZEN_PASSWORD_RESET_COMPLETED",
+        entity_type="citizen_account",
+        entity_id=account.account_id,
+        reasoning_summary="Citizen password updated via single-use token; citizen_session_id rotated.",
+        policy_rule="SINGLE_USE_EXPIRING_TOKEN_HASH",
+        result="ALLOWED",
+    )
+    db.commit()
+
+    return ResetPasswordResponse(
+        reset_completed=True,
+        actor_type="CITIZEN",
+        verification_required=not account.is_verified,
+        message=(
+            "Your citizen password has been updated. You can now sign in with your new password."
+            if account.is_verified
+            else (
+                "Your citizen password has been updated. Account verification remains pending before "
+                "password sign-in can succeed."
+            )
+        ),
+    )
+
+
+@router.post("/auth/citizen-login", response_model=TokenResponse)
+def login_registered_citizen(
+    payload: CitizenLoginRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> TokenResponse:
+    """Authenticate a registered citizen by email + password, strictly issuing CITIZEN role JWT."""
+    active_settings = _resolve_runtime_settings(request)
+    try:
+        citizen_ctx, account = authenticate_citizen_account(
+            db,
+            email=payload.email,
+            password=payload.password,
+        )
+    except HTTPException as exc:
+        write_audit_event(
+            db,
+            actor_type="CITIZEN",
+            actor_id="anonymous_login_attempt",
+            action="CITIZEN_LOGIN_FAILED",
+            entity_type="citizen_account",
+            entity_id="redacted",
+            reasoning_summary="Citizen credential verification failed or account inactive.",
+            policy_rule="CITIZEN_AUTH_STRICT_GENERIC_ERROR",
+            result="DENIED",
+        )
+        db.commit()
+        raise exc
+
+    account.last_login_at = datetime.now(timezone.utc)
+    if payload.language_hint in {"en", "mr", "hi"} and account.preferred_language != payload.language_hint:
+        account.preferred_language = payload.language_hint
+        account.updated_at = datetime.now(timezone.utc)
+
+    write_audit_event(
+        db,
+        actor_type="CITIZEN",
+        actor_id=citizen_ctx.actor_id,
+        action="CITIZEN_LOGIN_SUCCESS",
+        entity_type="citizen_account",
+        entity_id=account.account_id,
+        reasoning_summary="Registered citizen authenticated successfully.",
+        policy_rule="CITIZEN_ROLE_ONLY",
+        result="ALLOWED",
+    )
+    db.commit()
+
+    token = create_access_token(
+        actor_type="CITIZEN",
+        actor_id=citizen_ctx.actor_id,
+        department_id=None,
+        session_id=citizen_ctx.session_id,
+        auth_secret=active_settings.resolved_auth_secret(),
+    )
+    pref_lang = account.preferred_language if account.preferred_language in {"en", "mr", "hi"} else "en"
+    return TokenResponse(
+        access_token=token,
+        actor_type="CITIZEN",
+        actor_id=citizen_ctx.actor_id,
+        department_id=None,
+        session_id=citizen_ctx.session_id,
+        auth_kind="registered",
+        preferred_language=pref_lang,  # type: ignore[arg-type]
     )
 
 
 @router.post("/auth/login", response_model=TokenResponse)
-def login_staff_user(payload: StaffLoginRequest, request: Request) -> TokenResponse:
-    """Authenticate OFFICER, SUPERVISOR, or HUMAN_REVIEWER using environment credentials."""
+def login_staff_user(
+    payload: StaffLoginRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> TokenResponse:
+    """Authenticate OFFICER, SUPERVISOR, or HUMAN_REVIEWER using server-pinned credentials."""
     active_settings = _resolve_runtime_settings(request)
-    staff_ctx = authenticate_staff_user(
-        active_settings,
-        username=payload.username,
-        password=payload.password,
-        role=payload.role,
-        department_id=payload.department_id,
+    try:
+        staff_ctx = authenticate_staff_user(
+            active_settings,
+            username=payload.username,
+            password=payload.password,
+            role=payload.role,
+            department_id=payload.department_id,
+        )
+        if staff_ctx.department_id is not None:
+            dept_count = int(db.scalar(select(func.count()).select_from(Department)) or 0)
+            if dept_count > 0:
+                dept_exists = db.scalar(
+                    select(Department.department_id).where(
+                        Department.department_id == staff_ctx.department_id
+                    )
+                )
+                if dept_exists is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid staff credentials.",
+                    )
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            write_audit_event(
+                db,
+                actor_type=payload.role,
+                actor_id="unverified_staff_attempt",
+                action="STAFF_LOGIN_FAILED",
+                entity_type="staff_auth",
+                entity_id="redacted",
+                reasoning_summary="Staff credential verification or department check failed.",
+                policy_rule="STAFF_AUTH_STRICT_GENERIC_ERROR",
+                result="DENIED",
+            )
+            db.commit()
+        raise exc
+
+    write_audit_event(
+        db,
+        actor_type=staff_ctx.actor_type,
+        actor_id=staff_ctx.actor_id,
+        action="STAFF_LOGIN_SUCCESS",
+        entity_type="staff_auth",
+        entity_id=staff_ctx.actor_id,
+        reasoning_summary=(
+            f"Staff authenticated cleanly for role {staff_ctx.actor_type}"
+            + (f" scoped to {staff_ctx.department_id}." if staff_ctx.department_id else ".")
+        ),
+        policy_rule="STAFF_RBAC_PINNED",
+        result="ALLOWED",
     )
+    db.commit()
+
     token = create_access_token(
         actor_type=staff_ctx.actor_type,
         actor_id=staff_ctx.actor_id,
         department_id=staff_ctx.department_id,
+        session_id=staff_ctx.session_id,
         auth_secret=active_settings.resolved_auth_secret(),
     )
     return TokenResponse(
@@ -428,6 +789,8 @@ def login_staff_user(payload: StaffLoginRequest, request: Request) -> TokenRespo
         actor_type=staff_ctx.actor_type,
         actor_id=staff_ctx.actor_id,
         department_id=staff_ctx.department_id,
+        session_id=staff_ctx.session_id,
+        auth_kind="staff",
     )
 
 
@@ -505,10 +868,12 @@ def list_historical_grievances(
 @router.post("/grievances", response_model=GrievanceDetailOut, status_code=status.HTTP_201_CREATED)
 def create_grievance_endpoint(
     payload: CreateGrievanceRequest,
+    request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     actor: ActorContext = Depends(require_roles("CITIZEN", "AI_SYSTEM")),
     db: Session = Depends(get_db),
 ) -> GrievanceDetailOut:
+    active_settings = _resolve_runtime_settings(request)
     grievance = create_confirmed_grievance(
         db,
         actor=actor,
@@ -527,7 +892,12 @@ def create_grievance_endpoint(
         agent_name=payload.agent_name,
         model_version=payload.model_version,
     )
-    return _serialize_grievance(db, grievance, actor)
+    try:
+        sla_res = predict_sla_breach(db, grievance=grievance, model_path=active_settings.sla_model_path)
+        persist_sla_prediction_and_escalation(db, grievance=grievance, prediction=sla_res, commit_audit=True)
+    except Exception:
+        db.rollback()
+    return _serialize_grievance(db, grievance, actor, model_path=active_settings.sla_model_path)
 
 
 @router.get("/grievances", response_model=list[GrievanceDetailOut])
@@ -594,7 +964,7 @@ def get_grievance(
             detail="Citizens may only view grievances belonging to their session.",
         )
     enforce_officer_department_scope(actor, grievance, active_settings=active_settings)
-    return _serialize_grievance(db, grievance, actor)
+    return _serialize_grievance(db, grievance, actor, model_path=active_settings.sla_model_path)
 
 
 @router.patch("/grievances/{id_or_ref}/assign", response_model=GrievanceDetailOut)
@@ -618,7 +988,12 @@ def assign_grievance(
         confidence=payload.confidence,
         active_settings=active_settings,
     )
-    return _serialize_grievance(db, grievance, actor)
+    try:
+        sla_res = predict_sla_breach(db, grievance=grievance, model_path=active_settings.sla_model_path)
+        persist_sla_prediction_and_escalation(db, grievance=grievance, prediction=sla_res, commit_audit=True)
+    except Exception:
+        db.rollback()
+    return _serialize_grievance(db, grievance, actor, model_path=active_settings.sla_model_path)
 
 
 @router.patch("/grievances/{id_or_ref}/status", response_model=GrievanceDetailOut)
@@ -641,7 +1016,7 @@ def patch_grievance_status(
         confidence=payload.confidence,
         active_settings=active_settings,
     )
-    return _serialize_grievance(db, grievance, actor)
+    return _serialize_grievance(db, grievance, actor, model_path=active_settings.sla_model_path)
 
 
 @router.post("/incidents/link", response_model=IncidentOut)
@@ -1008,19 +1383,20 @@ def get_supervisor_sla_dashboard(
         should_alert = esc is not None or (remaining_hours is not None and remaining_hours <= 24.0)
         if should_alert:
             esc_id = esc.escalation_id if esc is not None else f"ESC-{g.public_reference}"
+            live_pred = (
+                predict_sla_breach(db, grievance=g, model_path=active_settings.sla_model_path)
+                if pred is None
+                else None
+            )
             risk_band = (
                 esc.risk_band
                 if esc is not None
-                else (
-                    pred.risk_band
-                    if pred is not None
-                    else ("CRITICAL" if remaining_hours is not None and remaining_hours <= 6.0 else "HIGH")
-                )
+                else (pred.risk_band if pred is not None else live_pred.risk_level)
             )
             predicted_risk = (
                 round(float(pred.predicted_risk), 4)
                 if pred is not None
-                else (0.9 if risk_band == "CRITICAL" else 0.72)
+                else live_pred.breach_probability
             )
             drivers: list[str] = []
             if g.identity_hiding and not privileged_mask_view:
@@ -1033,6 +1409,8 @@ def get_supervisor_sla_dashboard(
                             drivers = [str(x) for x in loaded]
                     except json.JSONDecodeError:
                         drivers = []
+                elif live_pred is not None:
+                    drivers = list(live_pred.risk_factors)
                 if not drivers:
                     if remaining_hours is not None:
                         drivers.append(f"Remaining time: {remaining_hours:.1f} hrs")
@@ -1125,6 +1503,7 @@ def acknowledge_supervisor_escalation(
 
 @router.get("/rag/precedents")
 def query_rag_precedents(
+    request: Request,
     query: str = Query(min_length=3, max_length=600),
     category_id: str | None = None,
     top_k: int = Query(default=3, ge=1, le=10),
@@ -1132,13 +1511,14 @@ def query_rag_precedents(
     db: Session = Depends(get_db),
 ) -> list[dict[str, object]]:
     """Retrieve local TF-IDF ChromaDB advisory precedents with strict citizen privacy filtering."""
+    active_settings = _resolve_runtime_settings(request)
     items = retrieve_historical_precedents(
         query_text=query,
         db=db,
         category_id=category_id,
         top_k=top_k,
         redact_for_citizen=(actor.actor_type == "CITIZEN"),
-        persist_directory=settings.chroma_persist_directory,
+        persist_directory=active_settings.chroma_persist_directory,
     )
     return [item.model_dump() for item in items]
 

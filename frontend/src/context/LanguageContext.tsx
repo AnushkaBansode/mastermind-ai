@@ -25,16 +25,27 @@ interface LanguageContextValue {
 const LanguageContext = createContext<LanguageContextValue | undefined>(undefined);
 const STORAGE_KEY = 'mastermind_lang';
 
+export function normalizeSupportedLanguage(raw: unknown): SupportedLanguage {
+  if (raw === 'en' || raw === 'mr' || raw === 'hi') {
+    return raw;
+  }
+  return 'en';
+}
+
 export function LanguageProvider({ children }: { children: ReactNode }) {
   const [language, setLanguageState] = useState<SupportedLanguage>(() => {
     try {
       const saved = window.localStorage.getItem(STORAGE_KEY);
-      if (saved === 'en' || saved === 'mr' || saved === 'hi') return saved;
+      return normalizeSupportedLanguage(saved);
     } catch {
       // Ignore storage access errors
     }
     return 'en';
   });
+
+  const setLanguage = (next: SupportedLanguage) => {
+    setLanguageState(normalizeSupportedLanguage(next));
+  };
 
   useEffect(() => {
     document.documentElement.lang = language;
@@ -49,7 +60,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     <LanguageContext.Provider
       value={{
         language,
-        setLanguage: setLanguageState,
+        setLanguage,
         t: DICTIONARIES[language],
       }}
     >
