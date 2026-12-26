@@ -21,6 +21,7 @@ import type {
   GrievanceStatus,
   HistoricalGrievanceRecord,
   HumanReviewTask,
+  IncidentDetail,
   IntakeDraftFields,
   IntakeDraftResponse,
   NotificationRecord,
@@ -235,8 +236,8 @@ function normalizeGrievanceCase(
       confidence: Number(raw.confidence ?? 0),
       supporting_evidence: reasonCodes.length > 0 ? reasonCodes : ['PostgreSQL verified grievance record'],
     },
-    precedents: [],
-    duplicate_candidates: [],
+    precedents: Array.isArray(raw.precedents) ? raw.precedents : [],
+    duplicate_candidates: Array.isArray(raw.duplicate_candidates) ? raw.duplicate_candidates : [],
     sla_prediction:
       raw.sla_prediction && typeof raw.sla_prediction === 'object'
         ? (raw.sla_prediction as GrievanceCase['sla_prediction'])
@@ -297,6 +298,8 @@ function normalizeHumanReviewTask(
     supporting_evidence: reasonCodes,
     status: decision,
     decision_notes: raw.reason ?? raw.decision_notes ?? null,
+    reviewer_id: typeof raw.reviewer_id === 'string' ? raw.reviewer_id : null,
+    reviewed_at: typeof raw.reviewed_at === 'string' ? raw.reviewed_at : null,
     created_at: String(raw.created_at ?? new Date().toISOString()),
   };
 }
@@ -648,16 +651,18 @@ export const grievanceService = {
     }
   },
 
-  async listGrievances(): Promise<GrievanceCase[]> {
+  async listGrievances(
+    authRole: 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER' = 'OFFICER'
+  ): Promise<GrievanceCase[]> {
     try {
       const [rows, audits] = await Promise.all([
         apiRequest<RawBackendRecord[]>('/api/grievances', {
           requiresAuth: true,
-          authRole: 'OFFICER',
+          authRole,
         }),
         apiRequest<AuditEvent[]>('/api/audit-logs', {
           requiresAuth: true,
-          authRole: 'OFFICER',
+          authRole,
         }).catch(() => [] as AuditEvent[]),
       ]);
       return rows.map((row) => {
@@ -670,21 +675,174 @@ export const grievanceService = {
     }
   },
 
+  async getIncident(
+    incidentId: string,
+    authRole: 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER' = 'SUPERVISOR'
+  ): Promise<IncidentDetail | null> {
+    try {
+      return await apiRequest<IncidentDetail>(
+        `/api/incidents/${encodeURIComponent(incidentId)}`,
+        { requiresAuth: true, authRole }
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  },
+
+  async linkIncident(
+    payload: {
+      primary_id_or_ref: string;
+      duplicate_id_or_ref: string;
+      similarity_score: number;
+      explanation: string;
+    },
+    authRole: 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER' = 'SUPERVISOR'
+  ): Promise<IncidentDetail> {
+    return apiRequest<IncidentDetail>('/api/incidents/link', {
+      method: 'POST',
+      requiresAuth: true,
+      authRole,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async assignGrievance(
+    idOrRef: string,
+    departmentId: string,
+    reason: string,
+    assigneeId?: string,
+    authRole: 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER' = 'HUMAN_REVIEWER'
+  ): Promise<GrievanceCase> {
+    const body: Record<string, string> = { department_id: departmentId, reason: reason.trim() };
+    if (assigneeId?.trim()) body.assignee_id = assigneeId.trim();
+    const raw = await apiRequest<RawBackendRecord>(
+      `/api/grievances/${encodeURIComponent(idOrRef)}/assign`,
+      {
+        method: 'PATCH',
+        requiresAuth: true,
+        authRole,
+        body: JSON.stringify(body),
+      }
+    );
+    return normalizeGrievanceCase(raw);
+  },
+
+  async getGrievanceForStaff(
+    referenceOrId: string,
+    authRole: 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER' = 'OFFICER'
+  ): Promise<GrievanceCase | null> {
+    try {
+      const raw = await apiRequest<RawBackendRecord>(
+        `/api/grievances/${encodeURIComponent(referenceOrId)}`,
+        {
+          requiresAuth: true,
+          authRole,
+        }
+      );
+      const audits = await apiRequest<AuditEvent[]>(
+        `/api/audit-logs?entity_id=${encodeURIComponent(String(raw.grievance_id))}`,
+        { requiresAuth: true, authRole }
+      ).catch(() => [] as AuditEvent[]);
+      return normalizeGrievanceCase(raw, audits);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        return null;
+      }
+      if (isDemoPreviewEnabled()) {
+        const needle = referenceOrId.trim().toUpperCase();
+        return (
+          previewCasesStore.find(
+            (item) =>
+              item.public_reference.toUpperCase() === needle ||
+              item.grievance_id.toUpperCase() === needle
+          ) ?? null
+        );
+      }
+      throw error;
+    }
+  },
+
+  async listAuditLogs(
+    entityId?: string,
+    authRole: 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER' = 'SUPERVISOR',
+    limit = 100
+  ): Promise<AuditEvent[]> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (entityId?.trim()) params.set('entity_id', entityId.trim());
+    try {
+      return await apiRequest<AuditEvent[]>(`/api/audit-logs?${params.toString()}`, {
+        requiresAuth: true,
+        authRole,
+      });
+    } catch (error) {
+      if (isDemoPreviewEnabled()) {
+        const all = previewCasesStore.flatMap((c) => c.audit_events);
+        return entityId
+          ? all.filter((evt) => evt.entity_id === entityId).slice(0, limit)
+          : all.slice(0, limit);
+      }
+      throw error;
+    }
+  },
+
+  async listRoleNotifications(
+    authRole: 'OFFICER' | 'SUPERVISOR' | 'HUMAN_REVIEWER',
+    limit = 30
+  ): Promise<NotificationRecord[]> {
+    try {
+      const rows = await apiRequest<RawBackendRecord[]>(`/api/notifications?limit=${limit}`, {
+        requiresAuth: true,
+        authRole,
+      });
+      return rows.map((n) => ({
+        notification_id: String(n.notification_id ?? ''),
+        grievance_id: String(n.grievance_id ?? ''),
+        channel: String(n.channel ?? 'SIMULATED_PORTAL_SINK'),
+        payload_redacted: String(n.payload_redacted ?? ''),
+        simulated_status: String(n.simulated_status ?? 'SIMULATED_DELIVERED'),
+        is_simulated: true,
+        created_at: String(n.created_at ?? new Date().toISOString()),
+        event_type: typeof n.event_type === 'string' ? n.event_type : undefined,
+        recipient_role: typeof n.recipient_role === 'string' ? n.recipient_role : undefined,
+        public_reference: typeof n.public_reference === 'string' ? n.public_reference : undefined,
+      }));
+    } catch (error) {
+      if (isDemoPreviewEnabled()) {
+        return previewCasesStore.flatMap((c) => c.notifications).slice(0, limit);
+      }
+      throw error;
+    }
+  },
+
   async updateGrievanceStatus(
     grievanceId: string,
     newStatus: GrievanceStatus,
-    departmentId?: string
+    departmentId?: string,
+    reason?: string,
+    assigneeId?: string
   ): Promise<GrievanceCase> {
+    const cleanedReason = reason?.trim();
+    const effectiveStatusReason =
+      cleanedReason && cleanedReason.length >= 3
+        ? cleanedReason
+        : `Status transitioned to ${newStatus} via Officer Workbench.`;
+    const effectiveAssignReason =
+      cleanedReason && cleanedReason.length >= 3
+        ? cleanedReason
+        : `Department assigned to ${departmentId} via Officer Workbench.`;
     try {
       if (departmentId) {
+        const assignPayload: Record<string, string> = {
+          department_id: departmentId,
+          reason: effectiveAssignReason,
+        };
+        if (assigneeId?.trim()) assignPayload.assignee_id = assigneeId.trim();
         await apiRequest(`/api/grievances/${encodeURIComponent(grievanceId)}/assign`, {
           method: 'PATCH',
           requiresAuth: true,
           authRole: 'OFFICER',
-          body: JSON.stringify({
-            department_id: departmentId,
-            reason: `Department assigned to ${departmentId} via Officer Workbench.`,
-          }),
+          body: JSON.stringify(assignPayload),
         });
       }
       const raw = await apiRequest<RawBackendRecord>(`/api/grievances/${encodeURIComponent(grievanceId)}/status`, {
@@ -693,7 +851,7 @@ export const grievanceService = {
         authRole: 'OFFICER',
         body: JSON.stringify({
           status: newStatus,
-          reason: `Status transitioned to ${newStatus} via Officer Workbench.`,
+          reason: effectiveStatusReason,
         }),
       });
       const audits = await apiRequest<AuditEvent[]>(
@@ -714,11 +872,12 @@ export const grievanceService = {
             target.department_name = dept.department_name;
           }
         }
+        if (assigneeId?.trim()) target.assignee_id = assigneeId.trim();
         target.status_history.push({
           status: newStatus,
           timestamp: now,
           actor_type: 'OFFICER',
-          note: 'Authorized officer update recorded in preview mode.',
+          note: effectiveStatusReason,
         });
         target.audit_events.unshift({
           event_id: `AUD-${Date.now()}`,
@@ -730,7 +889,7 @@ export const grievanceService = {
           entity_type: 'grievance',
           entity_id: target.grievance_id,
           confidence: null,
-          reasoning_summary: `Officer transitioned status to ${newStatus}.`,
+          reasoning_summary: effectiveStatusReason,
           policy_rule: 'VALIDATED_OFFICER_ACTION',
           timestamp: now,
           result: 'SUCCESS',

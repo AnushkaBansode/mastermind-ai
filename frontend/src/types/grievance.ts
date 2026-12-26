@@ -297,8 +297,21 @@ export interface HumanReviewTask {
   supporting_evidence: string[];
   status: 'PENDING' | 'APPROVED' | 'REASSIGNED' | 'INFO_REQUESTED';
   decision_notes: string | null;
+  reviewer_id?: string | null;
+  reviewed_at?: string | null;
   created_at: string;
   is_demo_preview?: boolean;
+}
+
+export interface IncidentDetail {
+  incident_id: string;
+  incident_title: string;
+  broad_location_taluka: string;
+  broad_location_locality: string;
+  status: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  linked_references: string[];
 }
 
 export interface HistoricalGrievanceRecord {

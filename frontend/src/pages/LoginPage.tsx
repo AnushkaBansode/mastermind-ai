@@ -4,11 +4,16 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  Briefcase,
+  Building2,
   CheckCircle2,
+  FlaskConical,
   Info,
   KeyRound,
+  Landmark,
   LogOut,
   Shield,
+  ShieldAlert,
   UserCircle2,
 } from 'lucide-react';
 import { getAuthorizedDashboardPath, useAuth } from '../context/AuthContext';
@@ -306,6 +311,78 @@ export function LoginPage() {
                 </form>
               ) : null}
             </div>
+
+            {/* Development-Only Preview Options (completely stripped in production builds) */}
+            {import.meta.env.DEV ? (
+              <div
+                role="region"
+                aria-label="Development-only dashboard previews"
+                className="rounded-2xl border border-amber-400 bg-amber-50/90 p-5 shadow-xs"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-200/80 text-amber-900">
+                    <FlaskConical className="h-5 w-5" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-bold text-amber-950">
+                        Development-Only UI Preview
+                      </h2>
+                      <span className="rounded-full border border-amber-500 bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-900">
+                        Mock Data · Dev Only
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-amber-900/90">
+                      Visual inspection shortcuts using isolated synthetic demo data{' '}
+                      (<code>DEMO-NND-*</code>). Disabled and removed from production builds. Does
+                      not bypass authentication or call backend staff APIs.
+                    </p>
+                    <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <Link
+                        to="/preview/officer/dashboard"
+                        className="inline-flex min-h-[42px] items-center justify-between gap-2 rounded-xl border border-[#0E7478] bg-white px-4 py-2 text-xs font-bold text-[#0E7478] transition-colors hover:bg-[#EAF4F5]"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Briefcase className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          <span>Preview Officer Dashboard</span>
+                        </span>
+                        <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      </Link>
+                      <Link
+                        to="/preview/department/dashboard"
+                        className="inline-flex min-h-[42px] items-center justify-between gap-2 rounded-xl bg-[#0F354D] px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-[#0B2A3E]"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Building2 className="h-4 w-4 shrink-0 text-[#5EEAD4]" aria-hidden="true" />
+                          <span>Preview Department Dashboard</span>
+                        </span>
+                        <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      </Link>
+                      <Link
+                        to="/preview/human-review/dashboard"
+                        className="inline-flex min-h-[42px] items-center justify-between gap-2 rounded-xl border border-amber-500 bg-white px-4 py-2 text-xs font-bold text-amber-900 transition-colors hover:bg-amber-100/70"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                          <span>Preview Human Review Dashboard</span>
+                        </span>
+                        <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      </Link>
+                      <Link
+                        to="/preview/admin/dashboard"
+                        className="inline-flex min-h-[42px] items-center justify-between gap-2 rounded-xl bg-[#0C1F2E] px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-[#0F354D]"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Landmark className="h-4 w-4 shrink-0 text-[#5EEAD4]" aria-hidden="true" />
+                          <span>Preview Administrator / Collector Dashboard</span>
+                        </span>
+                        <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      </Link>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
           </div>
         )}
       </section>
