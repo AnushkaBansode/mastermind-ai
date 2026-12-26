@@ -41,31 +41,34 @@ def verify_against_sqlite_readonly(
         sq_hist = conn.execute("SELECT COUNT(*) FROM historical_grievances").fetchone()[0]
 
     engine = build_engine(database_url=target_db_url)
-    with Session(engine) as session:
-        pg_depts = session.scalar(select(func.count()).select_from(Department)) or 0
-        pg_cats = session.scalar(select(func.count()).select_from(CategoryMaster)) or 0
-        pg_hist = session.scalar(select(func.count()).select_from(HistoricalGrievance)) or 0
+    try:
+        with Session(engine) as session:
+            pg_depts = session.scalar(select(func.count()).select_from(Department)) or 0
+            pg_cats = session.scalar(select(func.count()).select_from(CategoryMaster)) or 0
+            pg_hist = session.scalar(select(func.count()).select_from(HistoricalGrievance)) or 0
 
-        dangling_cats = session.scalar(
-            select(func.count())
-            .select_from(CategoryMaster)
-            .where(~CategoryMaster.responsible_department_id.in_(select(Department.department_id)))
-        ) or 0
-        dangling_hist_cat = session.scalar(
-            select(func.count())
-            .select_from(HistoricalGrievance)
-            .where(~HistoricalGrievance.category_id.in_(select(CategoryMaster.category_id)))
-        ) or 0
-        dangling_hist_dept = session.scalar(
-            select(func.count())
-            .select_from(HistoricalGrievance)
-            .where(~HistoricalGrievance.department_id.in_(select(Department.department_id)))
-        ) or 0
-        unsafe_sensitive = session.scalar(
-            select(func.count())
-            .select_from(HistoricalGrievance)
-            .where(HistoricalGrievance.sensitive.is_(True), HistoricalGrievance.ai_auto_closed.is_(True))
-        ) or 0
+            dangling_cats = session.scalar(
+                select(func.count())
+                .select_from(CategoryMaster)
+                .where(~CategoryMaster.responsible_department_id.in_(select(Department.department_id)))
+            ) or 0
+            dangling_hist_cat = session.scalar(
+                select(func.count())
+                .select_from(HistoricalGrievance)
+                .where(~HistoricalGrievance.category_id.in_(select(CategoryMaster.category_id)))
+            ) or 0
+            dangling_hist_dept = session.scalar(
+                select(func.count())
+                .select_from(HistoricalGrievance)
+                .where(~HistoricalGrievance.department_id.in_(select(Department.department_id)))
+            ) or 0
+            unsafe_sensitive = session.scalar(
+                select(func.count())
+                .select_from(HistoricalGrievance)
+                .where(HistoricalGrievance.sensitive.is_(True), HistoricalGrievance.ai_auto_closed.is_(True))
+            ) or 0
+    finally:
+        engine.dispose()
 
     if (pg_depts, pg_cats, pg_hist) != (sq_depts, sq_cats, sq_hist):
         raise AssertionError(

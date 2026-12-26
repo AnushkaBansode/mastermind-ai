@@ -82,24 +82,27 @@ def import_data(raw_dir: Path = DEFAULT_RAW_DIR, database_url: str | None = None
             raise ValueError(f"History {h.grievance_id} references unknown department {h.department_id}")
 
     engine = build_engine(database_url)
-    Base.metadata.create_all(bind=engine)
+    try:
+        Base.metadata.create_all(bind=engine)
 
-    with Session(engine) as session:
-        for d in departments:
-            session.merge(Department(**d.model_dump()))
-        session.flush()
+        with Session(engine) as session:
+            for d in departments:
+                session.merge(Department(**d.model_dump()))
+            session.flush()
 
-        for c in categories:
-            session.merge(CategoryMaster(**c.model_dump()))
-        session.flush()
+            for c in categories:
+                session.merge(CategoryMaster(**c.model_dump()))
+            session.flush()
 
-        for h in history:
-            session.merge(HistoricalGrievance(**h.model_dump()))
-        session.commit()
+            for h in history:
+                session.merge(HistoricalGrievance(**h.model_dump()))
+            session.commit()
 
-        dept_total = session.scalar(select(func.count()).select_from(Department)) or 0
-        cat_total = session.scalar(select(func.count()).select_from(CategoryMaster)) or 0
-        hist_total = session.scalar(select(func.count()).select_from(HistoricalGrievance)) or 0
+            dept_total = session.scalar(select(func.count()).select_from(Department)) or 0
+            cat_total = session.scalar(select(func.count()).select_from(CategoryMaster)) or 0
+            hist_total = session.scalar(select(func.count()).select_from(HistoricalGrievance)) or 0
+    finally:
+        engine.dispose()
 
     return ImportSummary(
         departments_count=dept_total,

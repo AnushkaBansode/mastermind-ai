@@ -28,12 +28,15 @@ def train_sla_model_from_db(
     random_state: int = 42,
 ) -> dict:
     engine = build_engine(database_url)
-    with Session(engine) as session:
-        rows = list(
-            session.scalars(
-                select(HistoricalGrievance).order_by(HistoricalGrievance.grievance_id.asc())
-            ).all()
-        )
+    try:
+        with Session(engine) as session:
+            rows = list(
+                session.scalars(
+                    select(HistoricalGrievance).order_by(HistoricalGrievance.grievance_id.asc())
+                ).all()
+            )
+    finally:
+        engine.dispose()
     return train_and_evaluate_sla_models(
         rows,
         model_output_path=output_path or settings.sla_model_path,

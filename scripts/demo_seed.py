@@ -634,24 +634,27 @@ def main() -> None:
     target_url = args.database_url or settings.resolved_database_url(require_postgres=False)
     engine = build_engine(database_url=target_url)
 
-    with Session(engine) as session:
-        if args.clean_only:
-            removed = reset_demo_records(session)
-            print(f"Removed reserved demo references only: {removed}")
-            return
+    try:
+        with Session(engine) as session:
+            if args.clean_only:
+                removed = reset_demo_records(session)
+                print(f"Removed reserved demo references only: {removed}")
+                return
 
-        summary = seed_demo_scenarios(session, reset_first=bool(args.reset))
-        print(
-            json.dumps(
-                {
-                    "seeded_references": summary.seeded_references,
-                    "skipped_references": summary.skipped_references,
-                    "removed_references": summary.removed_references,
-                    "incident_id": summary.incident_id,
-                },
-                indent=2,
+            summary = seed_demo_scenarios(session, reset_first=bool(args.reset))
+            print(
+                json.dumps(
+                    {
+                        "seeded_references": summary.seeded_references,
+                        "skipped_references": summary.skipped_references,
+                        "removed_references": summary.removed_references,
+                        "incident_id": summary.incident_id,
+                    },
+                    indent=2,
+                )
             )
-        )
+    finally:
+        engine.dispose()
 
 
 if __name__ == "__main__":

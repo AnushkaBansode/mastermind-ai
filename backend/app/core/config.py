@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -36,6 +36,20 @@ def normalize_database_url(raw_url: str) -> str:
     return url
 
 
+def is_transaction_pooler_url(raw_url: str) -> bool:
+    """Return True when a PostgreSQL URI targets PgBouncer transaction-mode port 6543."""
+    url = raw_url.strip()
+    if not url:
+        return False
+    normalized = normalize_database_url(url)
+    if normalized.startswith("sqlite"):
+        return False
+    try:
+        return urlparse(normalized).port == 6543
+    except ValueError:
+        return False
+
+
 class Settings(BaseSettings):
     """Application configuration loaded strictly from environment variables."""
 
@@ -43,6 +57,16 @@ class Settings(BaseSettings):
     database_url: str = ""
     migration_database_url: str = ""
     db_connection_mode: Literal["session", "transaction", "direct"] = "session"
+    db_pool_size: int = Field(default=3, ge=1, le=50)
+    db_max_overflow: int = Field(default=2, ge=0, le=100)
+    db_pool_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
+    db_pool_recycle_seconds: int = Field(default=300, ge=-1, le=86400)
+    db_migration_pool_size: int = Field(default=1, ge=1, le=10)
+    db_migration_max_overflow: int = Field(default=1, ge=0, le=10)
+    checkpoint_pool_min_size: int = Field(default=1, ge=0, le=20)
+    checkpoint_pool_max_size: int = Field(default=2, ge=1, le=50)
+    checkpoint_pool_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
+    checkpoint_pool_max_idle_seconds: float = Field(default=120.0, ge=1.0, le=3600.0)
 
     supabase_url: str = ""
     supabase_anon_key: str = ""
@@ -67,6 +91,14 @@ class Settings(BaseSettings):
     supervisor_login_password: str = ""
     human_reviewer_login_password: str = ""
     staff_auth_credentials_json: str = ""
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_use_tls: bool = True
+    password_reset_base_url: str = "http://localhost:5174/forgot-password"
+    password_reset_token_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
     rate_limit_enabled: bool = True
     auth_rate_limit_requests: int = Field(default=60, ge=1, le=5000)
     auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
@@ -100,6 +132,14 @@ class Settings(BaseSettings):
         if isinstance(value, (list, tuple)):
             return [str(item).strip() for item in value if str(item).strip()]
         return list(value or [])
+
+    @model_validator(mode="after")
+    def _validate_pool_bounds(self) -> "Settings":
+        if self.checkpoint_pool_max_size < self.checkpoint_pool_min_size:
+            raise ValueError(
+                "CHECKPOINT_POOL_MAX_SIZE must be greater than or equal to CHECKPOINT_POOL_MIN_SIZE."
+            )
+        return self
 
     model_config = SettingsConfigDict(
         env_file=str(PROJECT_ROOT / ".env"),
@@ -153,6 +193,31 @@ class Settings(BaseSettings):
         if mig:
             return normalize_database_url(mig)
         return self.resolved_database_url(require_postgres=require_postgres)
+
+    def resolved_connection_mode(
+        self,
+        *,
+        for_migrations: bool = False,
+        target_url: str | None = None,
+    ) -> Literal["session", "transaction", "direct"]:
+        """Resolve effective PostgreSQL pooling mode for runtime vs migration connections."""
+        if target_url:
+            url = normalize_database_url(target_url)
+        elif for_migrations:
+            url = self.resolved_migration_database_url()
+        else:
+            url = self.resolved_database_url()
+
+        if is_transaction_pooler_url(url):
+            return "transaction"
+
+        if for_migrations:
+            if self.db_connection_mode == "direct":
+                return "direct"
+            # Dedicated non-6543 MIGRATION_DATABASE_URL (or default) stays on Session Mode for DDL safety.
+            return "session"
+
+        return self.db_connection_mode
 
     def resolved_auth_secret(self) -> str:
         secret = self.auth_secret_key.strip()
@@ -225,6 +290,26 @@ class Settings(BaseSettings):
         """Return True only when tracing is enabled AND a non-empty API key is configured."""
         flag_enabled = bool(self.langchain_tracing_v2 or self.langsmith_tracing)
         return flag_enabled and bool(self.resolved_langsmith_api_key())
+
+    def resolve_sla_model_path(self, override_path: Path | str | None = None) -> Path:
+        """Resolve configured SLA model path cleanly across any working directory."""
+        raw_value = override_path if override_path is not None else self.sla_model_path
+        candidate = Path(str(raw_value).strip())
+        if candidate.is_absolute():
+            return candidate
+        if candidate.exists():
+            return candidate.resolve()
+        return PROJECT_ROOT / candidate
+
+    def resolve_chroma_persist_directory(self, override_path: Path | str | None = None) -> Path:
+        """Resolve configured ChromaDB directory cleanly across any working directory."""
+        raw_value = override_path if override_path is not None else self.chroma_persist_directory
+        candidate = Path(str(raw_value).strip())
+        if candidate.is_absolute():
+            return candidate
+        if candidate.exists():
+            return candidate.resolve()
+        return PROJECT_ROOT / candidate
 
 
 settings = Settings()
